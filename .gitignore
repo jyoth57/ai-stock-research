@@ -38,13 +38,17 @@ coverage.xml
 
 # ── Data files ────────────────────────────────────────────────────────────────
 data/raw/
-data/processed/
+data/processed/*
+!data/processed/.gitkeep
 data/chroma/
 data/cache/market_ingestion.sqlite3
 data/cache/stock_universe.json
 database/duckdb/*.duckdb
 database/backup/
-logs/
+logs/*
+!logs/*/
+logs/*/*
+!logs/*/.gitkeep
 *.parquet
 *.sqlite
 *.db
