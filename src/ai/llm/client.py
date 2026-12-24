@@ -114,6 +114,8 @@ class LLMClient:
             self._model = settings.deepseek_model
         elif self._provider == "ollama":
             self._model = settings.ollama_model
+        elif self._provider == "watsonx":
+            self._model = settings.watsonx_model
         else:
             self._model = settings.openai_model
 
@@ -178,14 +180,23 @@ class LLMClient:
         temperature: Optional[float] = None,
     ) -> str:
         """Send messages and return the assistant's reply as a string."""
+        return self.chat_with_usage(messages, temperature=temperature)[0]
+
+    def chat_with_usage(
+        self,
+        messages: list[dict[str, str]],
+        temperature: Optional[float] = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Send messages and return the reply with token and cost metadata."""
         temp = temperature if temperature is not None else self._temperature
 
         # watsonx CPD path
         if self._provider == "watsonx":
-            from src.ai.llm.watsonx_client import chat as _wx_chat
+            from src.ai.llm.watsonx_client import chat_with_usage as _wx_chat
             for attempt in range(1, self._max_retries + 1):
                 try:
-                    return _wx_chat(messages, max_tokens=self._max_tokens, temperature=temp)
+                    content, provider_usage = _wx_chat(messages, max_tokens=self._max_tokens, temperature=temp)
+                    return content, self._build_usage(messages, content, provider_usage)
                 except Exception as exc:
                     if attempt < self._max_retries:
                         wait = 2 ** attempt
@@ -203,7 +214,13 @@ class LLMClient:
                     temperature=temp,
                     max_tokens=self._max_tokens,
                 )
-                return response.choices[0].message.content or ""
+                content = response.choices[0].message.content or ""
+                provider_usage = {
+                    "input_tokens": getattr(response.usage, "prompt_tokens", None) if response.usage else None,
+                    "output_tokens": getattr(response.usage, "completion_tokens", None) if response.usage else None,
+                    "total_tokens": getattr(response.usage, "total_tokens", None) if response.usage else None,
+                }
+                return content, self._build_usage(messages, content, provider_usage)
             except Exception as exc:
                 if "rate_limit" in str(exc).lower() and attempt < self._max_retries:
                     wait = 2 ** attempt
@@ -212,6 +229,42 @@ class LLMClient:
                 else:
                     raise AgentError(f"LLM call failed: {exc}") from exc
         raise AgentError("Max retries exceeded for LLM call")
+
+    def _build_usage(
+        self,
+        messages: list[dict[str, str]],
+        content: str,
+        provider_usage: dict[str, Any],
+    ) -> dict[str, Any]:
+        input_tokens = provider_usage.get("input_tokens")
+        output_tokens = provider_usage.get("output_tokens")
+        source = "provider"
+        if input_tokens is None:
+            input_tokens = self.count_tokens("\n".join(message.get("content", "") for message in messages))
+            source = "estimated"
+        if output_tokens is None:
+            output_tokens = self.count_tokens(content)
+            source = "estimated"
+
+        input_tokens = int(input_tokens)
+        output_tokens = int(output_tokens)
+        input_rate = settings.llm_input_cost_per_1m_usd
+        output_rate = settings.llm_output_cost_per_1m_usd
+        input_cost = round(input_tokens * input_rate / 1_000_000, 8) if input_rate is not None else None
+        output_cost = round(output_tokens * output_rate / 1_000_000, 8) if output_rate is not None else None
+
+        return {
+            "provider": self._provider,
+            "model": self._model,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "total_tokens": int(provider_usage.get("total_tokens") or input_tokens + output_tokens),
+            "input_cost_usd": input_cost,
+            "output_cost_usd": output_cost,
+            "total_cost_usd": round(input_cost + output_cost, 8) if input_cost is not None and output_cost is not None else None,
+            "usage_source": source,
+            "cost_status": "configured" if input_cost is not None and output_cost is not None else "rate_not_configured",
+        }
 
     def structured_chat(
         self,

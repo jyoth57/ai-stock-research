@@ -19,7 +19,7 @@ export default function RightPanel() {
     <aside className="w-72 glass-heavy border-l border-border flex flex-col flex-shrink-0 animate-slide-in overflow-hidden">
       <div className="flex items-center justify-between px-4 py-3 border-b border-border flex-shrink-0">
         <span className="text-xs font-semibold uppercase tracking-widest text-text-muted">
-          {selectedStock ? selectedStock : 'Context'}
+          {selectedStock ? String(signals?.display_symbol ?? selectedStock) : 'Context'}
         </span>
         <button onClick={() => setRightPanelOpen(false)} className="btn-ghost p-1">
           <X size={14} />
@@ -42,13 +42,15 @@ export default function RightPanel() {
 function StockContextPanel({ symbol, signals, onOpen }: { symbol: string; signals: Record<string, unknown>; onOpen: () => void }) {
   const pct1d = signals?.pct_1d as number
   const score = signals?.momentum_score as number
+  const displaySymbol = String(signals?.display_symbol ?? symbol)
+  const exchange = String(signals?.exchange ?? (symbol.startsWith('BSE_') ? 'BSE' : 'NSE'))
 
   return (
     <div className="space-y-4 animate-fade-in">
       <div className="flex items-center justify-between">
         <div>
-          <h3 className="font-semibold text-text-primary">{symbol}</h3>
-          <span className="text-xs text-text-muted">NSE Equity</span>
+          <h3 className="font-semibold text-text-primary">{displaySymbol}</h3>
+          <span className="text-xs text-text-muted">{exchange} Equity</span>
         </div>
         <button onClick={onOpen} className="btn-ghost p-1.5">
           <ExternalLink size={13} />

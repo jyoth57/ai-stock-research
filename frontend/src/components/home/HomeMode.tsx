@@ -35,9 +35,10 @@ export default function HomeMode() {
         <div>
           <h1 className="text-xl font-bold text-text-primary">Good morning, Quant 👋</h1>
           <p className="text-sm text-text-muted mt-0.5">
-            {new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
-            {' · '}NSE markets{' '}
-            <span className="text-bull">Live</span>
+            Latest stored EOD session:{' '}
+            {overview?.data_as_of
+              ? new Date(`${overview.data_as_of}T00:00:00`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', year: 'numeric' })
+              : 'session date unavailable'}
           </p>
         </div>
         <div className="flex items-center gap-2">
@@ -151,7 +152,9 @@ function MiniList({ title, icon: Icon, iconColor, items, valueKey, valueSuffix, 
             >
               <div className="flex items-center gap-2">
                 <TrendingUp size={11} className="text-accent flex-shrink-0" />
-                <span className="text-sm font-medium text-text-primary">{item.symbol as string}</span>
+                <span className="text-sm font-medium text-text-primary" title={String(item.company_name ?? '')}>
+                  {String(item.display_symbol ?? item.symbol)}
+                </span>
               </div>
               <div className="flex items-center gap-3">
                 <span className="text-xs text-text-muted font-mono">₹{(item.last_close as number)?.toFixed(2)}</span>
@@ -178,7 +181,9 @@ function WatchlistRow({ symbol, data, onSelect }: { symbol: string; data: Record
   const pct = data?.pct_1d as number | undefined
   return (
     <button onClick={() => onSelect(symbol)} className="w-full flex items-center justify-between px-4 py-2.5 hover:bg-surface-hover transition-colors">
-      <span className="text-sm font-medium text-text-primary">{symbol}</span>
+      <span className="text-sm font-medium text-text-primary" title={String(data?.company_name ?? '')}>
+        {String(data?.display_symbol ?? symbol)}
+      </span>
       <div className="flex items-center gap-3">
         {data?.last_close && <span className="text-xs font-mono text-text-muted">₹{(data.last_close as number).toFixed(2)}</span>}
         {pct != null

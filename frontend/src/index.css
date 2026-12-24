@@ -3,47 +3,144 @@
 @tailwind utilities;
 
 @layer base {
+  :root {
+    color-scheme: dark;
+    --bg-rgb: 7 19 23;
+    --bg-100-rgb: 10 29 33;
+    --bg-200-rgb: 15 38 42;
+    --bg-300-rgb: 24 54 57;
+    --surface-rgb: 12 32 36;
+    --surface-card-rgb: 19 43 46;
+    --surface-hover-rgb: 90 155 139;
+    --border-rgb: 150 193 181;
+    --border-bright-rgb: 176 221 207;
+    --text-primary-rgb: 235 244 237;
+    --text-secondary-rgb: 164 190 179;
+    --text-muted-rgb: 111 139 128;
+    --bull-rgb: 66 211 153;
+    --bear-rgb: 255 111 104;
+    --gold-rgb: 244 190 89;
+    --grid-rgb: 115 177 161;
+    --glass-rgb: 7 23 27;
+    --accent-rgb: 69 220 171;
+    --accent-ink: #06221a;
+  }
+
+  :root[data-theme='day'] {
+    color-scheme: light;
+    --bg-rgb: 243 247 242;
+    --bg-100-rgb: 251 252 248;
+    --bg-200-rgb: 231 238 230;
+    --bg-300-rgb: 214 226 216;
+    --surface-rgb: 250 252 247;
+    --surface-card-rgb: 255 255 252;
+    --surface-hover-rgb: 220 233 222;
+    --border-rgb: 89 116 99;
+    --border-bright-rgb: 51 84 66;
+    --text-primary-rgb: 24 39 31;
+    --text-secondary-rgb: 71 91 78;
+    --text-muted-rgb: 77 96 82;
+    --bull-rgb: 21 135 89;
+    --bear-rgb: 204 66 69;
+    --gold-rgb: 153 103 20;
+    --grid-rgb: 84 124 98;
+    --glass-rgb: 245 250 244;
+  }
+
+  :root[data-theme='day'] { --accent-ink: #ffffff; }
+  :root[data-theme='day'][data-accent='jade'] { --accent-rgb: 28 122 86; }
+  :root[data-theme='day'][data-accent='cyan'] { --accent-rgb: 0 111 135; }
+  :root[data-theme='day'][data-accent='saffron'] { --accent-rgb: 129 77 5; }
+  :root[data-theme='day'][data-accent='coral'] { --accent-rgb: 171 58 50; }
+  :root[data-theme='day'][data-accent='orchid'] { --accent-rgb: 106 63 157; }
+
+  :root[data-accent='jade'] { --accent-rgb: 69 220 171; --accent-ink: #06221a; }
+  :root[data-accent='cyan'] { --accent-rgb: 56 194 215; --accent-ink: #052027; }
+  :root[data-accent='saffron'] { --accent-rgb: 238 174 61; --accent-ink: #2a1b03; }
+  :root[data-accent='coral'] { --accent-rgb: 244 112 100; --accent-ink: #2c0c09; }
+  :root[data-accent='orchid'] { --accent-rgb: 174 137 238; --accent-ink: #1c102d; }
+}
+
+@layer base {
   * { box-sizing: border-box; }
 
   html, body, #root {
     height: 100%;
     margin: 0;
     padding: 0;
-    background: #080c14;
-    color: #e2e8f0;
+    background: rgb(var(--bg-rgb));
+    color: rgb(var(--text-primary-rgb));
     font-family: 'Inter', system-ui, sans-serif;
     -webkit-font-smoothing: antialiased;
   }
 
   ::-webkit-scrollbar { width: 5px; height: 5px; }
   ::-webkit-scrollbar-track { background: transparent; }
-  ::-webkit-scrollbar-thumb { background: rgba(255,255,255,0.1); border-radius: 4px; }
-  ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,0.2); }
+  ::-webkit-scrollbar-thumb { background: rgb(var(--text-muted-rgb) / 0.35); border-radius: 4px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgb(var(--text-secondary-rgb) / 0.6); }
 
-  ::selection { background: rgba(30,144,255,0.3); }
+  ::selection { background: rgb(var(--accent-rgb) / 0.3); }
+}
+
+.app-shell {
+  background-color: rgb(var(--bg-rgb));
+  background-image:
+    linear-gradient(rgb(var(--grid-rgb) / 0.045) 1px, transparent 1px),
+    linear-gradient(90deg, rgb(var(--grid-rgb) / 0.045) 1px, transparent 1px);
+  background-size: 44px 44px;
+  background-position: center top;
+}
+
+.appearance-popover {
+  background: rgb(var(--glass-rgb) / 0.97);
+  box-shadow: 0 22px 60px rgb(0 0 0 / 0.28);
 }
 
 @layer components {
+  .chat-markdown { line-height: 1.75; overflow-wrap: anywhere; }
+  .chat-markdown > * + * { margin-top: 0.85rem; }
+  .chat-markdown h1, .chat-markdown h2, .chat-markdown h3 {
+    color: rgb(var(--text-primary-rgb));
+    font-weight: 600;
+    line-height: 1.4;
+    margin-top: 1.5rem;
+  }
+  .chat-markdown h1 { font-size: 1.125rem; }
+  .chat-markdown h2 { font-size: 1rem; }
+  .chat-markdown h3 { font-size: 0.925rem; }
+  .chat-markdown > :first-child { margin-top: 0; }
+  .chat-markdown strong { color: rgb(var(--text-primary-rgb)); font-weight: 600; }
+  .chat-markdown ul, .chat-markdown ol { padding-left: 1.4rem; }
+  .chat-markdown ul { list-style: disc; }
+  .chat-markdown ol { list-style: decimal; }
+  .chat-markdown li + li { margin-top: 0.4rem; }
+  .chat-markdown table { width: 100%; border-collapse: collapse; font-size: 0.8125rem; }
+  .chat-markdown th, .chat-markdown td { padding: 0.5rem 0.75rem; border-bottom: 1px solid rgb(var(--border-rgb) / 0.35); text-align: left; vertical-align: top; }
+  .chat-markdown th { color: rgb(var(--text-primary-rgb)); font-weight: 600; background: rgb(var(--surface-hover-rgb) / 0.08); }
+  .chat-markdown hr { border-color: rgb(var(--border-rgb) / 0.35); }
+  .chat-markdown a { color: rgb(var(--accent-rgb)); text-decoration: underline; }
+
   .glass {
-    background: rgba(255,255,255,0.03);
+    background: rgb(var(--glass-rgb) / 0.5);
     backdrop-filter: blur(12px);
     -webkit-backdrop-filter: blur(12px);
-    border: 1px solid rgba(255,255,255,0.07);
-    box-shadow: 0 4px 24px rgba(0,0,0,0.4), inset 0 1px 0 rgba(255,255,255,0.06);
+    border: 1px solid rgb(var(--border-rgb) / 0.16);
+    box-shadow: 0 4px 24px rgb(0 0 0 / 0.18), inset 0 1px 0 rgb(255 255 255 / 0.04);
   }
 
   .glass-heavy {
-    background: rgba(13,18,32,0.85);
+    background: rgb(var(--glass-rgb) / 0.91);
     backdrop-filter: blur(20px);
     -webkit-backdrop-filter: blur(20px);
-    border: 1px solid rgba(255,255,255,0.1);
-    box-shadow: 0 8px 32px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.08);
+        border: 1px solid rgb(var(--border-rgb) / 0.22);
+        box-shadow: 0 8px 32px rgb(0 0 0 / 0.23), inset 0 1px 0 rgb(255 255 255 / 0.05);
   }
 
   .btn-primary {
-    @apply px-4 py-2 bg-accent text-white rounded-lg font-medium text-sm
-           hover:bg-blue-500 active:scale-95 transition-all duration-150
+    @apply px-4 py-2 bg-accent rounded-lg font-medium text-sm
+          hover:brightness-110 active:scale-95 transition-all duration-150
            shadow-accent;
+    color: var(--accent-ink);
   }
 
   .btn-ghost {

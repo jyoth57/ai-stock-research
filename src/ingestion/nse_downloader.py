@@ -38,12 +38,14 @@ from __future__ import annotations
 import logging
 import time
 from datetime import date, timedelta
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from typing import Callable, Iterator, Optional
+from zipfile import BadZipFile, ZipFile
 
 import pandas as pd
 import requests
+from src.market.instruments import is_company_equity
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -72,6 +74,11 @@ log = logging.getLogger(__name__)
 NSE_BHAV_URL = (
     "https://nsearchives.nseindia.com/products/content/sec_bhavdata_full_{ddmmyyyy}.csv"
 )
+NSE_UDIFF_BHAV_URL = (
+    "https://nsearchives.nseindia.com/content/cm/"
+    "BhavCopy_NSE_CM_0_0_0_{yyyymmdd}_F_0000.csv.zip"
+)
+UDIFF_START_DATE = date(2024, 7, 8)
 
 _HEADERS = {
     "User-Agent": (
@@ -81,7 +88,7 @@ _HEADERS = {
     ),
     "Accept": "*/*",
     "Accept-Language": "en-US,en;q=0.9",
-    "Referer": "https://www.nseindia.com/",
+    "Referer": "https://www.nseindia.in/all-reports",
 }
 
 # Seconds to wait between day-file downloads
@@ -122,6 +129,10 @@ def _bhav_url(d: date) -> str:
     return NSE_BHAV_URL.format(ddmmyyyy=ddmmyyyy)
 
 
+def _udiff_bhav_url(d: date) -> str:
+    return NSE_UDIFF_BHAV_URL.format(yyyymmdd=d.strftime("%Y%m%d"))
+
+
 # ---------------------------------------------------------------------------
 # Single-day Bhavcopy fetch
 # ---------------------------------------------------------------------------
@@ -132,7 +143,10 @@ def _fetch_bhav(d: date, session: requests.Session) -> pd.DataFrame | None:
     Returns a DataFrame with columns [Symbol, Series, Open, High, Low, Close,
     Volume, Date] or None if the file is unavailable (holiday / future date).
     """
-    url = _bhav_url(d)
+    if d < UDIFF_START_DATE:
+        return _fetch_legacy_bhav(d, session)
+
+    url = _udiff_bhav_url(d)
     try:
         resp = session.get(url, timeout=30)
         if resp.status_code == 404:
@@ -144,30 +158,108 @@ def _fetch_bhav(d: date, session: requests.Session) -> pd.DataFrame | None:
         return None
 
     try:
-        df = pd.read_csv(StringIO(resp.text))
-    except Exception as exc:
-        log.warning("Failed to parse Bhavcopy for %s: %s", d, exc)
+        with ZipFile(BytesIO(resp.content)) as archive:
+            csv_names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+            if not csv_names:
+                raise ValueError("NSE UDiFF archive contains no CSV")
+            with archive.open(csv_names[0]) as csv_file:
+                df = pd.read_csv(csv_file)
+    except (BadZipFile, OSError, ValueError, pd.errors.ParserError) as exc:
+        log.warning("Failed to parse NSE UDiFF Bhavcopy for %s: %s", d, exc)
         return None
 
-    # Strip leading/trailing whitespace from column names
     df.columns = df.columns.str.strip()
+    required = {"TradDt", "TckrSymb", "SctySrs", "FinInstrmTp", "ISIN", "FinInstrmNm",
+                "OpnPric", "HghPric", "LwPric", "ClsPric", "TtlTradgVol"}
+    if not required.issubset(df.columns):
+        log.warning("NSE UDiFF Bhavcopy for %s is missing required columns", d)
+        return None
 
-    # Keep only EQ series
-    if "SERIES" in df.columns:
-        df = df[df["SERIES"].str.strip() == "EQ"].copy()
-
-    # Rename to canonical names
-    rename = {k: v for k, v in _COL_MAP.items() if k in df.columns}
-    df = df.rename(columns=rename)
-
-    # Parse the date column that comes from the CSV (e.g. "07-Jul-2026")
-    if "Date" in df.columns:
-        df["Date"] = pd.to_datetime(df["Date"], dayfirst=True)
-    else:
-        df["Date"] = pd.Timestamp(d)
+    df = df[
+        df.apply(
+            lambda row: is_company_equity(
+                exchange="NSE",
+                instrument_type=str(row["FinInstrmTp"]),
+                series=str(row["SctySrs"]),
+                isin=str(row["ISIN"]),
+                instrument_name=str(row["FinInstrmNm"]),
+            ),
+            axis=1,
+        )
+    ].copy()
+    df = df.rename(columns={
+        "TradDt": "Date",
+        "TckrSymb": "Symbol",
+        "SctySrs": "Series",
+        "OpnPric": "Open",
+        "HghPric": "High",
+        "LwPric": "Low",
+        "ClsPric": "Close",
+        "TtlTradgVol": "Volume",
+    })
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    df["Symbol"] = df["Symbol"].astype(str).str.strip().str.upper()
+    df = df.dropna(subset=["Date", "Symbol", "Close"])
 
     log.info("Bhavcopy %s  ->  %d EQ rows", d, len(df))
-    return df
+    return df[["Symbol", "Series", "Open", "High", "Low", "Close", "Volume", "Date"]]
+
+
+def _fetch_legacy_bhav(d: date, session: requests.Session) -> pd.DataFrame | None:
+    """Fetch NSE's legacy CSV format, retained for dates before UDiFF."""
+    try:
+        resp = session.get(_bhav_url(d), timeout=30)
+        if resp.status_code == 404:
+            return _fetch_historical_bhav(d, session)
+        resp.raise_for_status()
+    except requests.RequestException as exc:
+        log.warning("Could not fetch legacy Bhavcopy for %s: %s", d, exc)
+        return _fetch_historical_bhav(d, session)
+
+    try:
+        df = pd.read_csv(StringIO(resp.text))
+        df.columns = df.columns.str.strip()
+        if "SERIES" in df.columns:
+            df = df[df["SERIES"].astype(str).str.strip() == "EQ"].copy()
+        df = df.rename(columns={key: value for key, value in _COL_MAP.items() if key in df.columns})
+        if "Date" in df.columns:
+            df["Date"] = pd.to_datetime(df["Date"], dayfirst=True)
+        else:
+            df["Date"] = pd.Timestamp(d)
+        log.info("Legacy Bhavcopy %s  ->  %d EQ rows", d, len(df))
+        return df
+    except Exception as exc:
+        log.warning("Failed to parse legacy Bhavcopy for %s: %s", d, exc)
+        return None
+
+
+def _fetch_historical_bhav(d: date, session: requests.Session) -> pd.DataFrame | None:
+    month = ("JAN", "FEB", "MAR", "APR", "MAY", "JUN", "JUL", "AUG", "SEP", "OCT", "NOV", "DEC")[d.month - 1]
+    url = f"https://nsearchives.nseindia.com/content/historical/EQUITIES/{d.year}/{month}/cm{d.day:02d}{month}{d.year}bhav.csv.zip"
+    try:
+        response = session.get(url, timeout=30)
+        if response.status_code == 404:
+            return None
+        response.raise_for_status()
+        with ZipFile(BytesIO(response.content)) as archive:
+            names = [name for name in archive.namelist() if name.lower().endswith(".csv")]
+            if not names:
+                return None
+            with archive.open(names[0]) as csv_file:
+                frame = pd.read_csv(csv_file)
+        frame.columns = frame.columns.str.strip()
+        required = {"SYMBOL", "SERIES", "OPEN", "HIGH", "LOW", "CLOSE", "TOTTRDQTY"}
+        if not required.issubset(frame.columns):
+            return None
+        frame = frame[frame["SERIES"].astype(str).str.strip().eq("EQ")].copy()
+        frame = frame.rename(columns={"SYMBOL": "Symbol", "SERIES": "Series", "OPEN": "Open",
+                                     "HIGH": "High", "LOW": "Low", "CLOSE": "Close", "TOTTRDQTY": "Volume"})
+        frame["Symbol"] = frame["Symbol"].astype(str).str.strip().str.upper()
+        frame["Date"] = pd.Timestamp(d)
+        return frame[["Symbol", "Series", "Open", "High", "Low", "Close", "Volume", "Date"]]
+    except (requests.RequestException, BadZipFile, OSError, ValueError, pd.errors.ParserError) as exc:
+        log.warning("Could not fetch historical NSE bhavcopy for %s: %s", d, exc)
+        return None
 
 
 # ---------------------------------------------------------------------------

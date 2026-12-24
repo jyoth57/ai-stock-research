@@ -3,19 +3,15 @@ watsonx_client.py
 -----------------
 Client for IBM Cloud Pak for Data (CPD) watsonx.ai text/chat endpoint.
 
-Auth flow (SSO / API key)
--------------------------
-  POST {url}/icp4d-api/v1/authorize
-  Body: {"username": "...", "api_key": "..."}
-  Returns: {"token": "<bearer-jwt>"}
-
-The Bearer token is cached and refreshed automatically before expiry.
+Cloud Pak for Data 5.0 accepts a ZenApiKey authorization value made from the
+base64-encoded ``username:api_key`` pair. No separate token-exchange request is
+required. A prebuilt WATSONX_TOKEN may also include its authorization scheme.
 """
 
 from __future__ import annotations
 
 import logging
-import time
+import base64
 from typing import Any
 
 import httpx
@@ -24,46 +20,32 @@ from src.core.settings import settings
 
 log = logging.getLogger(__name__)
 
-_cached_token: str = ""
-_token_expiry: float = 0.0
-
-
 def _get_bearer_token() -> str:
-    """Return a valid Bearer token, fetching a new one when expired."""
-    global _cached_token, _token_expiry
-
-    # Use static token if explicitly provided
+    """Return a CPD ZenApiKey value or a user-supplied prebuilt token."""
     if settings.watsonx_token:
-        return settings.watsonx_token
+        return settings.watsonx_token.strip()
 
     if not settings.watsonx_username or not settings.watsonx_api_key:
         raise RuntimeError(
             "Set WATSONX_USERNAME + WATSONX_API_KEY (or WATSONX_TOKEN) in .env"
         )
 
-    if _cached_token and time.time() < _token_expiry:
-        return _cached_token
+    credentials = f"{settings.watsonx_username}:{settings.watsonx_api_key}".encode("utf-8")
+    return base64.b64encode(credentials).decode("ascii")
 
-    log.info("Fetching CPD Bearer token for %s", settings.watsonx_username)
-    auth_url = f"{settings.watsonx_url}/icp4d-api/v1/authorize"
-    resp = httpx.post(
-        auth_url,
-        json={"username": settings.watsonx_username, "api_key": settings.watsonx_api_key},
-        verify=False,
-        timeout=20,
-    )
-    if not resp.is_success:
-        raise RuntimeError(
-            f"CPD auth failed ({resp.status_code}): {resp.text[:300]}"
-        )
-    data = resp.json()
-    _cached_token = data.get("token") or data.get("access_token", "")
-    if not _cached_token:
-        raise RuntimeError(f"No token in CPD auth response: {data}")
-    # CPD tokens expire in ~12 h; refresh 30 min early
-    _token_expiry = time.time() + 11.5 * 3600
-    log.info("CPD token acquired (expires in ~11.5 h)")
-    return _cached_token
+
+def _authorization_header(token: str) -> str:
+    if token.casefold().startswith(("zenapikey ", "bearer ")):
+        return token
+    return f"ZenApiKey {token}"
+
+
+def _watsonx_base_url() -> str:
+    base_url = settings.watsonx_url.rstrip("/")
+    for suffix in ("/icp4d-api/v1/authorize", "/openapi/v1/authorize", "/openapi/v1"):
+        if base_url.casefold().endswith(suffix):
+            return base_url[:-len(suffix)]
+    return base_url
 
 
 def chat(
@@ -72,6 +54,15 @@ def chat(
     temperature: float = 0.0,
 ) -> str:
     """POST to CPD /ml/v1/text/chat and return the reply string."""
+    return chat_with_usage(messages, max_tokens=max_tokens, temperature=temperature)[0]
+
+
+def chat_with_usage(
+    messages: list[dict[str, str]],
+    max_tokens: int = 2000,
+    temperature: float = 0.0,
+) -> tuple[str, dict[str, Any]]:
+    """Return the reply and provider-reported token usage when available."""
     token = _get_bearer_token()
 
     payload: dict[str, Any] = {
@@ -88,11 +79,11 @@ def chat(
 
     def _call(tok: str) -> httpx.Response:
         return httpx.post(
-            f"{settings.watsonx_url}/ml/v1/text/chat",
-            params={"version": settings.watsonx_version},
+            f"{_watsonx_base_url()}/ml/v1/text/chat",
+            params={"version": settings.watsonx_api_version},
             json=payload,
             headers={
-                "Authorization": f"Bearer {tok}",
+                "Authorization": _authorization_header(tok),
                 "Content-Type":  "application/json",
                 "Accept":        "application/json",
             },
@@ -101,14 +92,6 @@ def chat(
         )
 
     resp = _call(token)
-
-    # Token expired mid-session — refresh once and retry
-    if resp.status_code == 401 and not settings.watsonx_token:
-        global _cached_token, _token_expiry
-        _cached_token = ""
-        _token_expiry = 0.0
-        token = _get_bearer_token()
-        resp = _call(token)
 
     if not resp.is_success:
         raise RuntimeError(f"CPD chat failed ({resp.status_code}): {resp.text[:400]}")
@@ -131,15 +114,36 @@ def chat(
             # Extract the last paragraph of reasoning as a best-effort answer
             paragraphs = [p.strip() for p in reasoning.strip().split("\n\n") if p.strip()]
             excerpt = paragraphs[-1] if paragraphs else reasoning[-500:]
-            return (
+            content = (
                 "⚠️ The model ran out of tokens while reasoning. "
                 "Partial reasoning:\n\n" + excerpt
             )
+            return content, _extract_usage(data)
 
         if choice.get("finish_reason") == "length" and content:
             log.warning("Response truncated (finish_reason=length) — returning partial content")
 
-        return content
+        return content, _extract_usage(data)
     except (KeyError, IndexError) as exc:
         raise RuntimeError(f"Unexpected CPD response: {data}") from exc
+
+
+def _extract_usage(data: dict[str, Any]) -> dict[str, int | None]:
+    usage = data.get("usage") or {}
+    return {
+        "input_tokens": _first_int(usage, "prompt_tokens", "input_tokens", "input_token_count"),
+        "output_tokens": _first_int(usage, "completion_tokens", "output_tokens", "output_token_count"),
+        "total_tokens": _first_int(usage, "total_tokens", "total_token_count"),
+    }
+
+
+def _first_int(values: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        value = values.get(key)
+        if value is not None:
+            try:
+                return int(value)
+            except (TypeError, ValueError):
+                return None
+    return None
 

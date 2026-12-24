@@ -1,32 +1,40 @@
 import { useState, useEffect, useRef } from 'react'
-import { useQuery } from '@tanstack/react-query'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { fetchScan, fetchExtendedScan, fetchMarketOverview, fetchSectorData,
-         startDownload, fetchDownloadStatus, cancelDownload } from '@/services/api'
+         startDownload, fetchDownloadStatus, cancelDownload, fetchDownloadCoverage, fetchDownloadSchedule, setDownloadSchedule } from '@/services/api'
 import { useStore } from '@/store'
 import {
   BarChart, Bar, LineChart, Line, Treemap, XAxis, YAxis, Tooltip,
   ResponsiveContainer, Cell, ScatterChart, Scatter, ZAxis,
 } from 'recharts'
-import { TrendingUp, TrendingDown, Activity, BarChart3, Flame, Zap, Filter, Download, RefreshCw, Database, Calendar, CheckCircle2, XCircle, Loader2, StopCircle } from 'lucide-react'
+import { TrendingUp, TrendingDown, Activity, BarChart3, Flame, Zap, Filter, Download, RefreshCw, Database, Calendar, CheckCircle2, XCircle, Loader2, StopCircle, Building2 } from 'lucide-react'
 import clsx from 'clsx'
 
 const DASHBOARDS = [
+  { id: 'daily10',    label: 'Daily 10',           icon: Activity },
   { id: 'overview',    label: 'Market Overview',   icon: Activity },
   { id: 'momentum',   label: 'Momentum',           icon: TrendingUp },
   { id: 'breakout',   label: 'Breakouts',          icon: Zap },
   { id: 'volume',     label: 'Volume',             icon: BarChart3 },
+  { id: 'movers',     label: 'Big Movers',         icon: TrendingDown },
   { id: 'sectors',    label: 'Sector Rotation',    icon: Flame },
   { id: 'deepscan',  label: 'Deep Scan',           icon: Filter },
   { id: 'data',      label: 'Data Update',         icon: Database },
 ]
 
 export default function DashboardMode() {
-  const { activeDashboard, setActiveDashboard } = useStore()
+  const { activeDashboard, setActiveDashboard, selectedSector, dashboardPreset } = useStore()
   const [filters, setFilters] = useState({ volumeSpike: false, above50dma: false, nearHigh: false })
+  const includeBreakoutContext = activeDashboard === 'breakout'
 
-  const { data: scan = [], isLoading: scanLoading, refetch } = useQuery({
-    queryKey: ['scan', filters],
-    queryFn: () => fetchScan({ volume_spike: filters.volumeSpike, above_50dma: filters.above50dma, near_high: filters.nearHigh }),
+  const { data: scan = [], isLoading: scanLoading, isError: scanError, refetch } = useQuery({
+    queryKey: ['scan', filters, includeBreakoutContext],
+    queryFn: () => fetchScan({
+      volume_spike: filters.volumeSpike,
+      above_50dma: filters.above50dma,
+      near_high: filters.nearHigh,
+      include_breakout_context: includeBreakoutContext,
+    }),
   })
 
   const { data: overview } = useQuery({ queryKey: ['overview'], queryFn: fetchMarketOverview })
@@ -78,13 +86,111 @@ export default function DashboardMode() {
       {/* Content */}
       <div className="flex-1 overflow-y-auto p-6 space-y-6">
         {activeDashboard === 'overview'  && <OverviewDashboard scan={scan} overview={overview} sectors={sectors} />}
+        {activeDashboard === 'daily10'   && <DailyShortlistDashboard scan={scan} />}
         {activeDashboard === 'momentum' && <MomentumDashboard scan={scan} loading={scanLoading} />}
-        {activeDashboard === 'breakout' && <BreakoutDashboard scan={scan} loading={scanLoading} />}
+        {activeDashboard === 'breakout' && <BreakoutDashboard scan={scan} loading={scanLoading} error={scanError} onRetry={() => refetch()} />}
         {activeDashboard === 'volume'   && <VolumeDashboard scan={scan} loading={scanLoading} />}
-        {activeDashboard === 'sectors'  && <SectorsDashboard sectors={sectors} />}
+        {activeDashboard === 'movers'   && <BigMoversDashboard scan={scan} loading={scanLoading} />}
+        {activeDashboard === 'sectors'  && <SectorsDashboard sectors={sectors} scan={scan} selectedSector={selectedSector} />}
         {activeDashboard === 'deepscan' && <DeepScanDashboard />}
         {activeDashboard === 'data'     && <DataUpdateDashboard />}
       </div>
+    </div>
+  )
+}
+
+function BigMoversDashboard({ scan, loading }: { scan: Record<string, unknown>[]; loading: boolean }) {
+  const { setSelectedStock } = useStore()
+  const movers = scan.filter((stock) => stock.big_mover)
+    .sort((a, b) => Math.abs(Number(b.pct_1d)) - Math.abs(Number(a.pct_1d)))
+  return (
+    <div className="space-y-4 animate-fade-in">
+      <h2 className="text-lg font-semibold text-text-primary">Big movers · absolute daily change ≥8%</h2>
+      <StocksTable data={movers} onSelect={setSelectedStock} columns={['symbol', 'last_close', 'pct_1d', 'momentum_score', 'volume_ratio']} loading={loading} />
+    </div>
+  )
+}
+
+function DailyShortlistDashboard({ scan }: { scan: Record<string, unknown>[] }) {
+  const { setSelectedStock } = useStore()
+  const momentum = [...scan]
+    .filter((stock) => Number.isFinite(Number(stock.momentum_score)))
+    .sort((a, b) => Number(b.momentum_score) - Number(a.momentum_score))
+    .slice(0, 5)
+  const momentumSymbols = new Set(momentum.map((stock) => stock.symbol))
+  const value = [...scan]
+    .filter((stock) => Number.isFinite(Number(stock.value_score)) && !momentumSymbols.has(stock.symbol))
+    .sort((a, b) => Number(b.value_score) - Number(a.value_score))
+    .slice(0, 3)
+  const selectedSymbols = new Set([...momentum, ...value].map((stock) => stock.symbol))
+  const breakout = [...scan]
+    .filter((stock) => stock.breakout && !selectedSymbols.has(stock.symbol))
+    .sort((a, b) => Number(b.momentum_score ?? 0) - Number(a.momentum_score ?? 0))
+    .slice(0, 2)
+
+  const groups = [
+    { title: 'Momentum', target: 5, items: momentum, metric: 'momentum_score', label: 'Momentum score' },
+    { title: 'Value', target: 3, items: value, metric: 'value_score', label: 'Value score' },
+    { title: 'Breakout', target: 2, items: breakout, metric: 'momentum_score', label: 'Momentum score' },
+  ]
+  const selectedCount = groups.reduce((count, group) => count + group.items.length, 0)
+
+  return (
+    <div className="space-y-5 animate-fade-in">
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-semibold text-text-primary">Daily research shortlist</h2>
+          <p className="mt-1 text-xs text-text-muted">Quant-ranked candidates from the latest available scan. Research candidates only, not buy or sell instructions.</p>
+        </div>
+        <div className="text-sm font-medium text-text-secondary">{selectedCount} / 10 candidates</div>
+      </div>
+
+      <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
+        {groups.map((group) => (
+          <section key={group.title} className="glass rounded-lg overflow-hidden">
+            <header className="flex items-center justify-between border-b border-border px-4 py-3">
+              <h3 className="text-sm font-semibold text-text-primary">{group.title}</h3>
+              <span className="text-xs text-text-muted">{group.items.length} / {group.target}</span>
+            </header>
+            {group.items.length ? (
+              <div className="divide-y divide-border">
+                {group.items.map((stock, index) => {
+                  const score = Number(stock[group.metric])
+                  const return20d = Number(stock.pct_20d)
+                  return (
+                    <button
+                      key={String(stock.symbol)}
+                      onClick={() => setSelectedStock(String(stock.symbol))}
+                      className="w-full px-4 py-3 text-left hover:bg-surface-hover transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-3">
+                        <span className="text-sm font-semibold text-text-primary" title={String(stock.company_name ?? '')}>
+                          {String(stock.display_symbol ?? stock.symbol ?? 'Unknown')}
+                        </span>
+                        <span className="text-xs text-accent">{group.label} {Number.isFinite(score) ? score.toFixed(1) : '—'}</span>
+                      </div>
+                      <div className="mt-1 flex items-center justify-between gap-3 text-xs text-text-muted">
+                        <span>{group.title === 'Breakout' ? 'Breakout signal' : group.title === 'Value' ? 'Fundamental value signal' : `Rank ${index + 1} momentum`}</span>
+                        <span className={Number.isFinite(return20d) && return20d >= 0 ? 'text-bull' : 'text-bear'}>
+                          {Number.isFinite(return20d) ? `${return20d > 0 ? '+' : ''}${return20d.toFixed(1)}% 20D` : '20D n/a'}
+                        </span>
+                      </div>
+                    </button>
+                  )
+                })}
+              </div>
+            ) : (
+              <div className="px-4 py-5 text-xs leading-relaxed text-text-muted">
+                {group.title === 'Value'
+                  ? 'Unavailable: the current scan does not provide a validated value score. Connect point-in-time fundamentals before ranking this bucket.'
+                  : 'No qualifying candidates in the current scan.'}
+              </div>
+            )}
+          </section>
+        ))}
+      </div>
+
+      <p className="text-xs text-text-muted">Selection uses the scanner’s deterministic scores and signals. Fundamental valuation and stage classification are not included until their validated data feeds are available.</p>
     </div>
   )
 }
@@ -145,7 +251,7 @@ function TopMoversChart({ data }: { data: Record<string, unknown>[] }) {
   const movers = [...data]
     .sort((a, b) => Math.abs(b.pct_1d as number) - Math.abs(a.pct_1d as number))
     .slice(0, 15)
-    .map((d) => ({ name: d.symbol as string, value: d.pct_1d as number }))
+    .map((d) => ({ name: (d.display_symbol ?? d.symbol) as string, value: d.pct_1d as number }))
 
   return (
     <ResponsiveContainer width="100%" height={220}>
@@ -224,26 +330,45 @@ function SectorTreemap({ data }: { data: SectorNode[] }) {
   return (
     <ResponsiveContainer width="100%" height={240}>
       <Treemap data={data} dataKey="size" aspectRatio={4 / 3} stroke="#0f1520"
-        content={({ x, y, width, height, index, name, ...rest }) => {
-          const item = data[index as number]
-          const fill = COLORS[index as number]
-          if ((width as number) < 30 || (height as number) < 20) return <g />
-          return (
-            <g>
-              <rect x={x} y={y} width={width} height={height} fill={fill} fillOpacity={0.85} rx={4} />
-              <text x={(x as number) + (width as number) / 2} y={(y as number) + (height as number) / 2 - 6}
-                textAnchor="middle" fill="white" fontSize={12} fontWeight={600}>
-                {name}
-              </text>
-              <text x={(x as number) + (width as number) / 2} y={(y as number) + (height as number) / 2 + 10}
-                textAnchor="middle" fill="rgba(255,255,255,0.8)" fontSize={10}>
-                {item?.avg_pct > 0 ? '+' : ''}{item?.avg_pct?.toFixed(1)}%
-              </text>
-            </g>
-          )
-        }}
+        content={<SectorTreemapCell data={data} colors={COLORS} />}
       />
     </ResponsiveContainer>
+  )
+}
+
+function SectorTreemapCell({
+  data,
+  colors,
+  x = 0,
+  y = 0,
+  width = 0,
+  height = 0,
+  index = 0,
+  name,
+}: {
+  data: SectorNode[]
+  colors: string[]
+  x?: number
+  y?: number
+  width?: number
+  height?: number
+  index?: number
+  name?: string
+}) {
+  const item = data[index]
+  if (width < 30 || height < 20) return <g />
+  return (
+    <g>
+      <rect x={x} y={y} width={width} height={height} fill={colors[index]} fillOpacity={0.85} rx={4} />
+      <text x={x + width / 2} y={y + height / 2 - 6}
+        textAnchor="middle" fill="white" fontSize={12} fontWeight={600}>
+        {name}
+      </text>
+      <text x={x + width / 2} y={y + height / 2 + 10}
+        textAnchor="middle" fill="rgba(255,255,255,0.8)" fontSize={10}>
+        {item?.avg_pct > 0 ? '+' : ''}{item?.avg_pct?.toFixed(1)}%
+      </text>
+    </g>
   )
 }
 
@@ -309,33 +434,149 @@ function MomentumDashboard({ scan, loading }: { scan: Record<string, unknown>[];
 
 // ── Breakout Dashboard ─────────────────────────────────────────────────────
 
-function BreakoutDashboard({ scan, loading }: { scan: Record<string, unknown>[]; loading: boolean }) {
+function BreakoutDashboard({ scan, loading, error, onRetry }: {
+  scan: Record<string, unknown>[]
+  loading: boolean
+  error: boolean
+  onRetry: () => void
+}) {
   const { setSelectedStock } = useStore()
+  const [confirmation, setConfirmation] = useState<'all' | 'volume' | 'trend'>('all')
   const breakouts = scan.filter((s) => s.breakout).sort((a, b) => (b.momentum_score as number) - (a.momentum_score as number))
+  const visibleBreakouts = breakouts.filter((stock) => {
+    if (confirmation === 'volume') return stock.volume_spike
+    if (confirmation === 'trend') return stock.above_50dma
+    return true
+  })
 
   return (
     <div className="space-y-6 animate-fade-in">
       <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
         {[
-          { label: 'Total Breakouts',     value: breakouts.length },
-          { label: 'With Volume Spike',   value: breakouts.filter((s) => s.volume_spike).length },
-          { label: 'Above 50 DMA',        value: breakouts.filter((s) => s.above_50dma).length },
-          { label: 'Near 52W High',       value: breakouts.filter((s) => s.near_52w_high).length },
+          { label: 'Total Breakouts',     value: error || loading ? '—' : breakouts.length },
+          { label: 'With Volume Spike',   value: error || loading ? '—' : breakouts.filter((s) => s.volume_spike).length },
+          { label: 'Above 50 DMA',        value: error || loading ? '—' : breakouts.filter((s) => s.above_50dma).length },
+          { label: 'Near 52W High',       value: error || loading ? '—' : breakouts.filter((s) => s.near_52w_high).length },
         ].map(({ label, value }) => (
           <div key={label} className="stat-card">
             <span className="text-xs text-text-muted">{label}</span>
-            <span className="text-2xl font-bold text-bull">{value}</span>
+            <span className="text-2xl font-bold text-bull">{typeof value === 'number' ? value.toLocaleString() : value}</span>
           </div>
         ))}
       </div>
-      <StocksTable
-        data={breakouts}
-        onSelect={setSelectedStock}
-        columns={['symbol', 'last_close', 'pct_1d', 'pct_20d', 'volume_ratio', 'above_50dma', 'near_52w_high', 'momentum_score']}
-        loading={loading}
-      />
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <p className="max-w-3xl text-xs leading-relaxed text-text-muted">
+          Daily NSE/BSE Bhavcopy. A breakout means the session close is above the highest close of the prior 20 sessions;
+          volume is compared with the average of those 20 sessions. End-of-day research signal only, not investment advice.
+        </p>
+        <div className="flex items-center gap-1 rounded-lg border border-border p-1" role="group" aria-label="Filter breakout confirmations">
+          {[
+            { id: 'all', label: 'All' },
+            { id: 'volume', label: '2×+ volume' },
+            { id: 'trend', label: 'Above 50-day avg' },
+          ].map(({ id, label }) => (
+            <button
+              key={id}
+              type="button"
+              aria-pressed={confirmation === id}
+              onClick={() => setConfirmation(id as typeof confirmation)}
+              className={clsx(
+                'whitespace-nowrap rounded-md px-3 py-1.5 text-xs transition-colors',
+                confirmation === id ? 'bg-accent text-white' : 'text-text-muted hover:text-text-primary'
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {error ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 border-y border-border py-6">
+          <p className="text-sm text-text-secondary">Breakout data could not be loaded. No candidate count is available.</p>
+          <button type="button" onClick={onRetry} className="btn-ghost flex items-center gap-2 text-xs">
+            <RefreshCw size={13} /> Retry
+          </button>
+        </div>
+      ) : <>
+      {!loading && <div className="text-xs text-text-muted">Showing {visibleBreakouts.length} of {breakouts.length} breakout candidates</div>}
+      {loading ? (
+        <div className="py-10 text-center text-sm text-text-muted">Preparing breakout context…</div>
+      ) : visibleBreakouts.length ? (
+        <div className="divide-y divide-border border-y border-border">
+          {visibleBreakouts.map((stock) => {
+            const close = Number(stock.last_close)
+            const level = Number(stock.breakout_level)
+            const extensionPct = Number.isFinite(close) && Number.isFinite(level) && level !== 0
+              ? ((close / level) - 1) * 100
+              : null
+            const volumeRatio = Number(stock.volume_ratio)
+            const highDistance = Number(stock.pct_from_52w_high)
+            const sessionDate = String(stock.as_of ?? '').slice(0, 10) || 'Session n/a'
+
+            return (
+              <button
+                key={String(stock.symbol)}
+                type="button"
+                onClick={() => setSelectedStock(String(stock.symbol))}
+                className="grid w-full grid-cols-1 gap-3 py-4 text-left transition-colors hover:bg-surface-hover sm:grid-cols-[minmax(150px,1fr)_repeat(3,minmax(120px,1fr))] sm:items-center sm:px-3"
+              >
+                <div className="min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold text-accent" title={String(stock.company_name ?? '')}>
+                      {String(stock.display_symbol ?? stock.symbol)}
+                    </span>
+                    <span className="text-xs text-text-muted">{sessionDate}</span>
+                  </div>
+                  <div className="mt-1 text-xs text-text-secondary">
+                    Close ₹{Number.isFinite(close) ? close.toFixed(2) : '—'}
+                    {' · '}trigger ₹{Number.isFinite(level) ? level.toFixed(2) : '—'}
+                    {extensionPct !== null && <span className="text-text-muted"> · {extensionPct >= 0 ? '+' : ''}{extensionPct.toFixed(2)}% above</span>}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] uppercase text-text-muted">Volume vs prior 20 sessions</div>
+                  <div className={clsx('mt-1 text-sm font-medium', stock.volume_spike ? 'text-bull' : 'text-text-secondary')}>
+                    {Number.isFinite(volumeRatio) ? `${volumeRatio.toFixed(2)}× average` : 'Unavailable'}
+                    <span className="ml-1 text-xs text-text-muted">{stock.volume_spike ? 'confirmed' : 'below 2×'}</span>
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] uppercase text-text-muted">Trend and range</div>
+                  <div className="mt-1 text-sm text-text-secondary">
+                    {stock.above_50dma ? 'Above' : 'Below'} 50-day avg
+                    <span className="mx-1 text-text-muted">·</span>
+                    {Number.isFinite(highDistance) ? `${highDistance.toFixed(1)}% from 52-week closing high` : '52-week distance n/a'}
+                  </div>
+                </div>
+
+                <div>
+                  <div className="text-[11px] uppercase text-text-muted">Price change</div>
+                  <div className="mt-1 text-sm text-text-secondary">
+                    1D {formatSignedPct(stock.pct_1d)}
+                    <span className="mx-1 text-text-muted">·</span>
+                    20D {formatSignedPct(stock.pct_20d)}
+                  </div>
+                </div>
+              </button>
+            )
+          })}
+        </div>
+      ) : (
+        <div className="py-10 text-center text-sm text-text-muted">
+          {breakouts.length ? 'No candidates match this confirmation filter.' : 'No breakout candidates in the latest available scan.'}
+        </div>
+      )}
+      </>}
     </div>
   )
+}
+
+function formatSignedPct(value: unknown): string {
+  const number = Number(value)
+  return Number.isFinite(number) ? `${number > 0 ? '+' : ''}${number.toFixed(2)}%` : 'n/a'
 }
 
 // ── Volume Dashboard ────────────────────────────────────────────────────────
@@ -392,6 +633,12 @@ type DownloadStatus = {
   interval: string | null
   error: string | null
   elapsed_sec: number | null
+  current_exchange: string | null
+  inserted_rows: number
+  updated_rows: number
+  unavailable_days: number
+  skipped_days: number
+  unavailable_dates: { exchange: string; date: string }[]
 }
 
 function DataUpdateDashboard() {
@@ -400,17 +647,39 @@ function DataUpdateDashboard() {
   const oneY      = new Date(Date.now() - 365 * 86400_000).toISOString().slice(0, 10)
   const twoY      = new Date(Date.now() - 730 * 86400_000).toISOString().slice(0, 10)
   const fiveY     = new Date(Date.now() - 5 * 365 * 86400_000).toISOString().slice(0, 10)
+  const twentyYearsAgo = new Date()
+  twentyYearsAgo.setFullYear(twentyYearsAgo.getFullYear() - 20)
+  const twentyY = twentyYearsAgo.toISOString().slice(0, 10)
 
-  const [universe,   setUniverse]   = useState('large_cap')
+  const [universes,  setUniverses]  = useState<string[]>(['large_cap'])
+  const [exchanges,  setExchanges]  = useState<string[]>(['NSE', 'BSE'])
   const [interval,   setInterval_]  = useState('1d')
   const [startDate,  setStartDate]  = useState(threeM)
   const [endDate,    setEndDate]    = useState(today)
   const [rebuildDb,  setRebuildDb]  = useState(true)
+  const [automaticUpdates, setAutomaticUpdates] = useState(true)
+  const [coverageSearch, setCoverageSearch] = useState('')
+  const [coverageExchange, setCoverageExchange] = useState('')
+  const [coverageOffset, setCoverageOffset] = useState(0)
+  const queryClient = useQueryClient()
 
   const [jobStatus, setJobStatus] = useState<DownloadStatus | null>(null)
   const [polling,   setPolling]   = useState(false)
   const [error,     setError]     = useState<string | null>(null)
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null)
+  const { data: coverage } = useQuery({ queryKey: ['download-coverage', coverageSearch, coverageExchange, coverageOffset], queryFn: () => fetchDownloadCoverage(coverageSearch, coverageExchange, coverageOffset), refetchInterval: polling ? 10000 : 60000 })
+  const { data: schedule } = useQuery({ queryKey: ['download-schedule'], queryFn: fetchDownloadSchedule, refetchInterval: 60000 })
+
+  useEffect(() => {
+    if (schedule?.configured) setAutomaticUpdates(schedule.enabled)
+  }, [schedule?.configured, schedule?.enabled])
+
+  useEffect(() => {
+    fetchDownloadStatus().then((status) => {
+      if (status.status !== 'idle') setJobStatus(status)
+      if (['running', 'building_db'].includes(status.status)) setPolling(true)
+    }).catch(() => undefined)
+  }, [])
 
   // ── Polling loop ─────────────────────────────────────────────────────────
   useEffect(() => {
@@ -424,24 +693,32 @@ function DataUpdateDashboard() {
         setJobStatus(s)
         if (!['running', 'building_db'].includes(s.status)) {
           setPolling(false)
+          void queryClient.invalidateQueries({ queryKey: ['download-coverage'] })
         }
       } catch { /* network hiccup — keep polling */ }
     }
     tick()
     pollRef.current = setInterval(tick, 1000)
     return () => { if (pollRef.current) clearInterval(pollRef.current) }
-  }, [polling])
+  }, [polling, queryClient])
 
   const handleStart = async () => {
     setError(null)
+    if (!exchanges.length || (exchanges.includes('NSE') && !universes.length)) {
+      setError('Select at least one exchange and, for NSE, at least one universe.')
+      return
+    }
     try {
       await startDownload({
-        universe,
+        universes,
+        exchanges,
         start: startDate,
         end: endDate,
         interval,
         rebuild_db: rebuildDb,
+        automatic_updates: automaticUpdates,
       })
+      void queryClient.invalidateQueries({ queryKey: ['download-schedule'] })
       setPolling(true)
     } catch (e: unknown) {
       const msg = (e as { response?: { data?: { detail?: string } } })?.response?.data?.detail ?? 'Failed to start download'
@@ -456,7 +733,7 @@ function DataUpdateDashboard() {
   }
 
   const isRunning = jobStatus && ['running', 'building_db'].includes(jobStatus.status)
-  const isDone    = jobStatus?.status === 'done'
+  const isDone    = jobStatus?.status === 'done' || jobStatus?.status === 'done_with_gaps'
   const isFailed  = jobStatus?.status === 'error'
   const isCancelled = jobStatus?.status === 'cancelled'
 
@@ -466,6 +743,7 @@ function DataUpdateDashboard() {
     { label: '1 Year',   start: oneY  },
     { label: '2 Years',  start: twoY  },
     { label: '5 Years',  start: fiveY },
+    { label: '20 Years', start: twentyY },
   ]
 
   return (
@@ -476,32 +754,48 @@ function DataUpdateDashboard() {
         <div className="flex items-center gap-3">
           <Database size={18} className="text-accent" />
           <div>
-            <h2 className="text-sm font-semibold text-text-primary">NSE Data Update</h2>
+            <h2 className="text-sm font-semibold text-text-primary">Exchange Data Update</h2>
             <p className="text-xs text-text-muted mt-0.5">
-              Downloads from NSE Bhavcopy archives. Data is merged with existing Parquets.
+              NSE and BSE daily archives are checked against stored coverage before updating.
             </p>
           </div>
         </div>
 
-        {/* Universe */}
-        <div className="space-y-2">
-          <label className="text-xs font-semibold text-text-secondary uppercase tracking-wider">Universe</label>
-          <div className="grid grid-cols-2 gap-2">
-            {UNIVERSE_OPTIONS.map(opt => (
-              <button key={opt.value} onClick={() => setUniverse(opt.value)}
-                disabled={!!isRunning}
-                className={clsx(
-                  'text-left px-4 py-3 rounded-xl border transition-all',
-                  universe === opt.value
-                    ? 'bg-accent-dim border-accent/50 text-text-primary'
-                    : 'border-border text-text-secondary hover:border-accent/30 hover:bg-surface-hover',
-                  isRunning && 'opacity-50 cursor-not-allowed',
-                )}>
-                <div className="text-xs font-semibold">{opt.label}</div>
-                <div className="text-[10px] text-text-muted mt-0.5">{opt.sub}</div>
-              </button>
+        <fieldset className="space-y-2" disabled={!!isRunning}>
+          <legend className="text-xs font-semibold text-text-secondary uppercase tracking-wider">Exchanges</legend>
+          <div className="flex gap-5 pt-1">
+            {['NSE', 'BSE'].map(exchange => (
+              <label key={exchange} className="flex items-center gap-2 text-sm text-text-primary">
+                <input type="checkbox" checked={exchanges.includes(exchange)}
+                  onChange={event => setExchanges(current => event.target.checked ? [...current, exchange] : current.filter(value => value !== exchange))}
+                  className="accent-accent" />
+                {exchange}
+              </label>
             ))}
           </div>
+        </fieldset>
+
+        {/* Universe */}
+        <div className="space-y-2">
+          <label className="text-xs font-semibold text-text-secondary uppercase tracking-wider">NSE Universe</label>
+          <div className="grid grid-cols-2 gap-2">
+            {UNIVERSE_OPTIONS.map(opt => (
+              <label key={opt.value}
+                className={clsx(
+                  'flex items-start gap-2 text-left px-4 py-3 rounded-lg border transition-all',
+                  universes.includes(opt.value)
+                    ? 'bg-accent-dim border-accent/50 text-text-primary'
+                    : 'border-border text-text-secondary hover:border-accent/30 hover:bg-surface-hover',
+                  (isRunning || !exchanges.includes('NSE')) && 'opacity-50',
+                )}>
+                <input type="checkbox" checked={universes.includes(opt.value)} disabled={!!isRunning || !exchanges.includes('NSE')}
+                  onChange={event => setUniverses(current => event.target.checked ? [...current, opt.value] : current.filter(value => value !== opt.value))}
+                  className="accent-accent mt-0.5" />
+                <span><span className="block text-xs font-semibold">{opt.label}</span><span className="block text-[10px] text-text-muted mt-0.5">{opt.sub}</span></span>
+              </label>
+            ))}
+          </div>
+          <p className="text-xs text-text-muted">All NSE includes the other NSE selections. BSE downloads all equity scrips separately.</p>
         </div>
 
         {/* Interval */}
@@ -527,9 +821,9 @@ function DataUpdateDashboard() {
 
         {/* Date range */}
         <div className="space-y-2">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
             <label className="text-xs font-semibold text-text-secondary uppercase tracking-wider">Date Range</label>
-            <div className="flex gap-1.5">
+            <div className="flex gap-1.5 flex-wrap">
               {PRESETS.map(p => (
                 <button key={p.label} onClick={() => { setStartDate(p.start); setEndDate(today) }}
                   disabled={!!isRunning}
@@ -557,7 +851,7 @@ function DataUpdateDashboard() {
         </div>
 
         {/* Options */}
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
           <button onClick={() => setRebuildDb(v => !v)} disabled={!!isRunning}
             className={clsx(
               'flex items-center gap-2 px-3 py-2 rounded-lg border text-xs transition-all',
@@ -572,7 +866,22 @@ function DataUpdateDashboard() {
             </div>
             Rebuild signals DB after download
           </button>
+          <label className="flex items-center gap-2 text-xs text-text-secondary">
+            <input type="checkbox" checked={automaticUpdates} disabled={!!isRunning}
+              onChange={event => {
+                const enabled = event.target.checked
+                setAutomaticUpdates(enabled)
+                if (schedule?.configured) {
+                  setDownloadSchedule(enabled)
+                    .then(() => queryClient.invalidateQueries({ queryKey: ['download-schedule'] }))
+                    .catch(() => { setAutomaticUpdates(!enabled); setError('Could not update the automatic schedule.') })
+                }
+              }} className="accent-accent" />
+            Update automatically at 19:00 IST
+          </label>
         </div>
+        <p className="text-xs text-text-muted">Automatic updates use the saved selection while the API is running. Recent sessions are rechecked for revisions.</p>
+        {schedule?.configured && <p className="text-xs text-text-secondary">Saved schedule: {schedule.enabled ? `on at ${schedule.time_ist} IST` : 'off'}{schedule.last_attempted_date ? ` · last attempted ${schedule.last_attempted_date}` : ''}</p>}
 
         {/* Error */}
         {error && (
@@ -613,7 +922,7 @@ function DataUpdateDashboard() {
                 isDone      ? 'text-bull'           :
                 isFailed    ? 'text-bear'           :
                 isCancelled ? 'text-yellow-400'     : 'text-text-muted')}>
-                {jobStatus.status === 'building_db' ? 'Rebuilding Database…' : jobStatus.status}
+                {jobStatus.status === 'building_db' ? 'Rebuilding Database…' : jobStatus.status === 'done_with_gaps' ? 'Done with unavailable dates' : jobStatus.status}
               </span>
             </div>
             {jobStatus.elapsed_sec != null && (
@@ -624,7 +933,7 @@ function DataUpdateDashboard() {
           {/* Progress bar */}
           <div className="space-y-1.5">
             <div className="flex justify-between text-[10px] text-text-muted">
-              <span>{jobStatus.completed_days} / {jobStatus.total_days} trading days</span>
+              <span>{jobStatus.completed_days} / {jobStatus.total_days} exchange days{jobStatus.current_exchange ? ` · ${jobStatus.current_exchange}` : ''}</span>
               <span className="font-mono font-semibold text-accent">{jobStatus.pct}%</span>
             </div>
             <div className="h-2.5 bg-bg-200 rounded-full overflow-hidden">
@@ -646,6 +955,10 @@ function DataUpdateDashboard() {
               { label: 'Interval',       value: jobStatus.interval === '1d' ? 'Daily' : 'Weekly' },
               { label: 'Current Date',   value: jobStatus.current_date ?? '—' },
               { label: 'Symbols Saved',  value: jobStatus.symbols_saved > 0 ? jobStatus.symbols_saved.toLocaleString() : '—' },
+              { label: 'Candles Added',   value: jobStatus.inserted_rows?.toLocaleString() ?? '0' },
+              { label: 'Candles Updated', value: jobStatus.updated_rows?.toLocaleString() ?? '0' },
+              { label: 'Unavailable Days', value: jobStatus.unavailable_days?.toLocaleString() ?? '0' },
+              { label: 'Already Covered', value: jobStatus.skipped_days?.toLocaleString() ?? '0' },
             ].map(({ label, value }) => (
               <div key={label} className="bg-bg-200/50 rounded-lg px-3 py-2.5">
                 <div className="text-[10px] text-text-muted">{label}</div>
@@ -665,12 +978,57 @@ function DataUpdateDashboard() {
           {isDone && (
             <div className="flex items-center gap-2 px-4 py-3 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-xs text-emerald-400">
               <CheckCircle2 size={14} />
-              Download complete — {jobStatus.symbols_saved.toLocaleString()} symbols saved.
-              {rebuildDb && ' Signals database has been rebuilt.'}
+              {jobStatus.status === 'done_with_gaps'
+                ? 'Finished with unavailable dates. These can include holidays or inaccessible archives and remain retryable.'
+                : 'Download complete.'}
             </div>
           )}
+          {!!jobStatus.unavailable_dates?.length && <details className="text-xs text-text-secondary">
+            <summary className="cursor-pointer">Unavailable dates ({jobStatus.unavailable_dates.length})</summary>
+            <p className="mt-2 leading-relaxed break-words">{jobStatus.unavailable_dates.map(item => `${item.exchange} ${item.date}`).join(', ')}</p>
+          </details>}
         </div>
       )}
+
+      <div className="space-y-3 pb-6">
+        <h3 className="text-sm font-semibold text-text-primary">Stored Data Coverage</h3>
+        <p className="text-xs text-text-muted">File modification times are shown for previously inventoried data. Coverage does not guarantee every trading session is present.</p>
+        {coverage?.exchanges.length ? (
+          <div className="overflow-x-auto border border-border rounded-md">
+            <table className="w-full text-xs text-left">
+              <thead className="bg-bg-200 text-text-secondary"><tr>{['Exchange', 'Stocks', 'Earliest', 'Latest', 'Candles', 'Last checked', 'Last modified'].map(label => <th key={label} className="p-3 whitespace-nowrap font-medium">{label}</th>)}</tr></thead>
+              <tbody>{coverage.exchanges.map(item => <tr key={item.exchange} className="border-t border-border text-text-primary">
+                <td className="p-3">{item.exchange}</td><td className="p-3">{item.symbols.toLocaleString()}</td><td className="p-3 whitespace-nowrap">{item.first_date}</td><td className="p-3 whitespace-nowrap">{item.last_date}</td><td className="p-3">{item.candles.toLocaleString()}</td><td className="p-3 whitespace-nowrap">{new Date(item.last_checked_at).toLocaleString()}</td><td className="p-3 whitespace-nowrap">{item.last_modified_at ? new Date(item.last_modified_at).toLocaleString() : '—'}</td>
+              </tr>)}</tbody>
+            </table>
+          </div>
+        ) : <p className="text-xs text-text-muted">Existing files are inventoried when the API starts or a download begins.</p>}
+        {!!coverage?.exchanges.length && <details className="text-xs text-text-secondary">
+          <summary className="cursor-pointer py-2">Stock-level coverage</summary>
+          <div className="flex flex-wrap gap-2 pb-3">
+            <input aria-label="Search stock coverage" placeholder="Search symbol or BSE code" value={coverageSearch}
+              onChange={event => { setCoverageSearch(event.target.value); setCoverageOffset(0) }}
+              className="bg-bg-200 border border-border rounded-md px-3 py-2 text-text-primary" />
+            <select aria-label="Filter coverage by exchange" value={coverageExchange}
+              onChange={event => { setCoverageExchange(event.target.value); setCoverageOffset(0) }}
+              className="bg-bg-200 border border-border rounded-md px-3 py-2 text-text-primary">
+              <option value="">All exchanges</option><option value="NSE">NSE</option><option value="BSE">BSE</option>
+            </select>
+          </div>
+          <div className="overflow-x-auto border border-border rounded-md">
+            <table className="w-full text-left"><thead className="bg-bg-200"><tr>{['Exchange', 'Symbol', 'From', 'To', 'Span', 'Candles', 'Last checked', 'Last modified', 'Added', 'Updated'].map(label => <th key={label} className="p-2 whitespace-nowrap font-medium">{label}</th>)}</tr></thead>
+              <tbody>{coverage.assets.map(item => <tr key={`${item.exchange}-${item.symbol}`} className="border-t border-border"><td className="p-2">{item.exchange}</td><td className="p-2">{item.symbol}</td><td className="p-2 whitespace-nowrap">{item.first_date}</td><td className="p-2 whitespace-nowrap">{item.last_date}</td><td className="p-2 whitespace-nowrap">{((new Date(item.last_date).getTime() - new Date(item.first_date).getTime()) / (365.25 * 86400_000)).toFixed(1)} years</td><td className="p-2">{item.candle_count.toLocaleString()}</td><td className="p-2 whitespace-nowrap">{new Date(item.last_checked_at).toLocaleString()}</td><td className="p-2 whitespace-nowrap">{item.last_modified_at ? new Date(item.last_modified_at).toLocaleString() : '—'}</td><td className="p-2">{item.last_inserted}</td><td className="p-2">{item.last_updated}</td></tr>)}</tbody>
+            </table>
+          </div>
+          <div className="flex items-center justify-between gap-3 pt-2">
+            <span>{coverage.total.toLocaleString()} stocks</span>
+            <div className="flex gap-2">
+              <button className="btn-ghost text-xs disabled:opacity-40" disabled={coverageOffset === 0} onClick={() => setCoverageOffset(value => Math.max(0, value - 100))}>Previous</button>
+              <button className="btn-ghost text-xs disabled:opacity-40" disabled={coverageOffset + 100 >= coverage.total} onClick={() => setCoverageOffset(value => value + 100)}>Next</button>
+            </div>
+          </div>
+        </details>}
+      </div>
     </div>
   )
 }
@@ -702,10 +1060,19 @@ const BQ_COLORS: Record<string, string> = {
 
 function DeepScanDashboard() {
   const { setSelectedStock } = useStore()
+  const { dashboardPreset, setDashboardPreset } = useStore()
   const [filters, setFilters] = useState({
     breakout: false, hh_hl: false, volume_confirmed: false,
-    min_confidence: 0, grade: '',
+    min_confidence: 0, min_rsi: 0, max_rsi: 100, grade: '',
   })
+  const [preset, setPreset] = useState<string | null>(null)
+
+  useEffect(() => {
+    if (!dashboardPreset) return
+    setPreset(dashboardPreset)
+    setFilters((current) => ({ ...current, min_rsi: 0, max_rsi: dashboardPreset === 'rsi_oversold' ? 30 : 100 }))
+    setDashboardPreset(null)
+  }, [dashboardPreset, setDashboardPreset])
 
   const params: Record<string, unknown> = {}
   if (filters.breakout)          params.breakout = true
@@ -713,6 +1080,8 @@ function DeepScanDashboard() {
   if (filters.volume_confirmed)  params.volume_confirmed = true
   if (filters.min_confidence > 0) params.min_confidence = filters.min_confidence
   if (filters.grade)             params.grade = filters.grade
+  if (filters.min_rsi > 0)       params.min_rsi = filters.min_rsi
+  if (filters.max_rsi < 100)     params.max_rsi = filters.max_rsi
 
   const { data: rows = [], isLoading, refetch } = useQuery({
     queryKey: ['extended_scan', filters],
@@ -721,12 +1090,19 @@ function DeepScanDashboard() {
 
   const GRADE_OPTIONS = ['', 'A', 'B', 'C', 'D', 'F']
   const CONF_OPTIONS  = [0, 40, 60, 75]
+  const visibleRows = rows.filter((row: Record<string, unknown>) => {
+    if (preset === 'near_52w_high') return Boolean(row.near_52w_high)
+    if (preset === 'golden_cross') return row.ema50_above_ema200 === true
+    if (preset === 'death_cross') return row.ema50_above_ema200 === false
+    return true
+  })
 
   return (
     <div className="space-y-4 animate-fade-in">
       {/* Filter bar */}
       <div className="glass rounded-2xl px-4 py-3 flex items-center gap-3 flex-wrap">
         <span className="text-xs font-semibold text-text-muted uppercase tracking-wider">Filters</span>
+        {preset && <span className="tag-accent">{({ rsi_oversold: 'RSI ≤30', near_52w_high: 'Near 52-week high', golden_cross: 'EMA 50 above 200', death_cross: 'EMA 50 below 200' } as Record<string, string>)[preset] ?? preset}</span>}
 
         {/* Toggle filters */}
         {([
@@ -772,11 +1148,11 @@ function DeepScanDashboard() {
       {/* KPI strip */}
       <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
         {[
-          { label: 'Total',      value: rows.length },
-          { label: 'Grade A',    value: rows.filter((r: Record<string, unknown>) => r.technical_grade === 'A').length },
-          { label: 'Grade B',    value: rows.filter((r: Record<string, unknown>) => r.technical_grade === 'B').length },
-          { label: 'Breakouts',  value: rows.filter((r: Record<string, unknown>) => r.breakout).length },
-          { label: 'Str. Bull',  value: rows.filter((r: Record<string, unknown>) => r.trend_classification === 'Strong Bullish').length },
+          { label: 'Total',      value: visibleRows.length },
+          { label: 'Grade A',    value: visibleRows.filter((r: Record<string, unknown>) => r.technical_grade === 'A').length },
+          { label: 'Grade B',    value: visibleRows.filter((r: Record<string, unknown>) => r.technical_grade === 'B').length },
+          { label: 'Breakouts',  value: visibleRows.filter((r: Record<string, unknown>) => r.breakout).length },
+          { label: 'Str. Bull',  value: visibleRows.filter((r: Record<string, unknown>) => r.trend_classification === 'Strong Bullish').length },
         ].map(({ label, value }) => (
           <div key={label} className="stat-card">
             <span className="text-xs text-text-muted">{label}</span>
@@ -786,7 +1162,7 @@ function DeepScanDashboard() {
       </div>
 
       {/* Full analysis table */}
-      <DeepScanTable data={rows} onSelect={setSelectedStock} loading={isLoading} />
+      <DeepScanTable data={visibleRows} onSelect={setSelectedStock} loading={isLoading} />
     </div>
   )
 }
@@ -874,7 +1250,9 @@ function DeepScanTable({ data, onSelect, loading }: {
                   const val = row[c]
 
                   if (c === 'symbol') return (
-                    <td key={c} className="px-2 py-2 font-semibold text-accent whitespace-nowrap sticky left-0 bg-bg-100 z-10">{val as string}</td>
+                    <td key={c} className="px-2 py-2 font-semibold text-accent whitespace-nowrap sticky left-0 bg-bg-100 z-10" title={String(row.company_name ?? '')}>
+                      {String(row.display_symbol ?? val)}
+                    </td>
                   )
 
                   if (c === 'price' || c === 'entry' || c === 'stop_loss' ||
@@ -1014,7 +1392,8 @@ function DeepScanTable({ data, onSelect, loading }: {
 
 // ── Sector Rotation ────────────────────────────────────────────────────────
 
-function SectorsDashboard({ sectors }: { sectors: Record<string, unknown>[] }) {
+function SectorsDashboard({ sectors, scan, selectedSector }: { sectors: Record<string, unknown>[]; scan: Record<string, unknown>[]; selectedSector: string | null }) {
+  const { setSelectedStock, setSelectedSector } = useStore()
   const demo = sectors.length ? sectors : [
     { name: 'Defence',    avg_pct: 4.1, count: 12, avg_score: 82 },
     { name: 'Renewable',  avg_pct: 3.1, count: 18, avg_score: 78 },
@@ -1044,9 +1423,26 @@ function SectorsDashboard({ sectors }: { sectors: Record<string, unknown>[] }) {
         </Panel>
 
         <Panel title="Sector Heatmap" icon={Flame}>
-          <SectorTreemap data={demo as SectorNode[]} />
+          <SectorTreemap data={demo.map((item) => ({
+            name: String(item.name),
+            size: Number(item.count),
+            avg_pct: Number(item.avg_pct),
+          }))} />
         </Panel>
       </div>
+      {selectedSector && (
+        <Panel title={`${selectedSector} constituents`} icon={Building2}>
+          <div className="mb-3 flex items-center justify-between">
+            <span className="text-xs text-text-muted">Latest available NSE scan</span>
+            <button onClick={() => setSelectedSector(null)} className="btn-ghost text-xs">Clear sector</button>
+          </div>
+          <StocksTable
+            data={scan.filter((stock) => String(stock.sector ?? 'Other').toLowerCase() === selectedSector.toLowerCase())}
+            onSelect={setSelectedStock}
+            columns={['symbol', 'last_close', 'pct_1d', 'momentum_score']}
+          />
+        </Panel>
+      )}
     </div>
   )
 }
@@ -1066,7 +1462,7 @@ function Panel({ title, icon: Icon, children }: { title: string; icon: React.Ele
 }
 
 const COL_LABELS: Record<string, string> = {
-  symbol: 'Symbol', last_close: 'Close', pct_1d: '1D%', pct_5d: '5D%', pct_20d: '20D%',
+  symbol: 'Symbol', as_of: 'Session', last_close: 'Close', breakout_level: '20-session level', pct_1d: '1D%', pct_5d: '5D%', pct_20d: '20D%',
   volume_ratio: 'Vol/Avg', momentum_score: 'Score', above_50dma: '>50DMA',
   near_52w_high: 'NearHigh', breakout: 'Breakout', volume_spike: 'VolSpike',
   // Extended technicals
@@ -1139,7 +1535,9 @@ function StocksTable({ data, onSelect, columns, loading }: {
                 {columns.map((c) => {
                   const val = row[c]
                   if (c === 'symbol') return (
-                    <td key={c} className="px-3 py-2 font-semibold text-accent whitespace-nowrap">{val as string}</td>
+                    <td key={c} className="px-3 py-2 font-semibold text-accent whitespace-nowrap" title={String(row.company_name ?? '')}>
+                      {String(row.display_symbol ?? val)}
+                    </td>
                   )
                   if (typeof val === 'boolean') return (
                     <td key={c} className={clsx('px-3 py-2 font-medium', val ? 'text-bull' : 'text-text-muted')}>
@@ -1165,6 +1563,9 @@ function StocksTable({ data, onSelect, columns, loading }: {
                     </td>
                   )
                   if (c === 'last_close') return (
+                    <td key={c} className="px-3 py-2 font-mono text-text-primary whitespace-nowrap">₹{(val as number).toFixed(2)}</td>
+                  )
+                  if (c === 'breakout_level') return (
                     <td key={c} className="px-3 py-2 font-mono text-text-primary whitespace-nowrap">₹{(val as number).toFixed(2)}</td>
                   )
                   return <td key={c} className="px-3 py-2 text-text-secondary">{String(val ?? '—')}</td>

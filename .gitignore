@@ -40,6 +40,10 @@ coverage.xml
 data/raw/
 data/processed/
 data/chroma/
+data/cache/market_ingestion.sqlite3
+data/cache/stock_universe.json
+database/duckdb/*.duckdb
+database/backup/
 logs/
 *.parquet
 *.sqlite

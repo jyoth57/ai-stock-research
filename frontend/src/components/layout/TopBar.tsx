@@ -1,7 +1,8 @@
 import { useState, useEffect, useRef } from 'react'
-import { Search, Bot, LayoutDashboard, FlaskConical, TrendingUp, Command, Star, Settings, ChevronDown } from 'lucide-react'
-import { useStore } from '@/store'
-import { fetchSymbolList } from '@/services/api'
+import { createPortal } from 'react-dom'
+import { Search, Bot, LayoutDashboard, FlaskConical, TrendingUp, Command, Star, Settings, LogOut, CreditCard, Sun, Moon, X } from 'lucide-react'
+import { useStore, type AccentPalette, type AppearanceTheme } from '@/store'
+import { fetchSymbolDirectory, type StockSymbolOption } from '@/services/api'
 import { useQuery } from '@tanstack/react-query'
 import clsx from 'clsx'
 
@@ -14,14 +15,30 @@ const PLACEHOLDERS = [
   'Stocks similar to Suzlon before rally…',
 ]
 
-export default function TopBar() {
-  const { setCommandPaletteOpen, setMode, mode } = useStore()
+const ACCENTS: Array<{ id: AccentPalette; label: string; color: string }> = [
+  { id: 'jade', label: 'Jade', color: '#45dcab' },
+  { id: 'cyan', label: 'Lagoon', color: '#38c2d7' },
+  { id: 'saffron', label: 'Saffron', color: '#eeae3d' },
+  { id: 'coral', label: 'Coral', color: '#f47064' },
+  { id: 'orchid', label: 'Orchid', color: '#ae89ee' },
+]
+
+export default function TopBar({ authUser, onLogout }: {
+  authUser?: { display_name: string; email: string; role: 'admin' | 'user'; plan?: string }
+  onLogout?: () => void
+}) {
+  const { setCommandPaletteOpen, setMode, mode, appearance, setAppearance } = useStore()
   const [placeholder, setPlaceholder] = useState(PLACEHOLDERS[0])
   const [query, setQuery] = useState('')
   const [showSuggestions, setShowSuggestions] = useState(false)
+  const [appearanceOpen, setAppearanceOpen] = useState(false)
   const inputRef = useRef<HTMLInputElement>(null)
 
-  const { data: symbols = [] } = useQuery({ queryKey: ['symbols'], queryFn: fetchSymbolList, staleTime: Infinity })
+  const { data: symbols = [] } = useQuery<StockSymbolOption[]>({
+    queryKey: ['symbols', 'directory'],
+    queryFn: fetchSymbolDirectory,
+    staleTime: Infinity,
+  })
 
   // Rotate placeholder
   useEffect(() => {
@@ -40,15 +57,22 @@ export default function TopBar() {
   }, [setCommandPaletteOpen])
 
   const filteredSymbols = query.length >= 1
-    ? symbols.filter((s: string) => s.startsWith(query.toUpperCase())).slice(0, 8)
+    ? symbols.filter((item) =>
+      item.display_symbol.toUpperCase().startsWith(query.toUpperCase()) ||
+      item.company_name.toUpperCase().includes(query.toUpperCase())
+    ).slice(0, 8)
     : []
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault()
     if (!query.trim()) return
     setShowSuggestions(false)
-    if (symbols.includes(query.toUpperCase())) {
-      useStore.getState().setSelectedStock(query.toUpperCase())
+    const match = symbols.find((item) =>
+      item.display_symbol.toUpperCase() === query.trim().toUpperCase() ||
+      (item.exchange === 'NSE' && item.symbol === query.trim().toUpperCase())
+    )
+    if (match) {
+      useStore.getState().setSelectedStock(match.symbol)
     } else {
       useStore.getState().addMessage({ id: Date.now().toString(), role: 'user', content: query, timestamp: new Date() })
       setMode('chat')
@@ -62,10 +86,12 @@ export default function TopBar() {
     { id: 'dashboard', label: 'Dashboard',  icon: TrendingUp },
     { id: 'explorer',  label: 'Explorer',   icon: Star },
     { id: 'workbench', label: 'Workbench',  icon: FlaskConical },
+    { id: 'plans',     label: 'Plans',      icon: CreditCard },
   ] as const
 
   return (
-    <header className="h-14 glass-heavy border-b border-border flex items-center gap-3 px-4 z-50 flex-shrink-0">
+    <>
+    <header className="relative h-14 glass-heavy border-b border-border flex items-center gap-3 px-4 z-50 flex-shrink-0">
       {/* Logo */}
       <div className="flex items-center gap-2 w-52 flex-shrink-0">
         <div className="w-7 h-7 rounded-lg bg-accent flex items-center justify-center shadow-accent">
@@ -117,15 +143,16 @@ export default function TopBar() {
         {/* Autocomplete dropdown */}
         {showSuggestions && filteredSymbols.length > 0 && (
           <div className="absolute top-full mt-1 left-0 right-0 glass-heavy rounded-lg border border-border overflow-hidden z-50 animate-fade-in">
-            {filteredSymbols.map((s: string) => (
+            {filteredSymbols.map((item) => (
               <button
-                key={s}
-                onMouseDown={() => { useStore.getState().setSelectedStock(s); setQuery(''); setShowSuggestions(false) }}
+                key={item.symbol}
+                onMouseDown={() => { useStore.getState().setSelectedStock(item.symbol); setQuery(''); setShowSuggestions(false) }}
                 className="w-full text-left px-4 py-2.5 text-sm flex items-center gap-3 hover:bg-surface-hover transition-colors"
               >
                 <TrendingUp size={12} className="text-accent flex-shrink-0" />
-                <span className="text-text-primary font-medium">{s}</span>
-                <span className="text-text-muted text-xs ml-auto">NSE</span>
+                <span className="text-text-primary font-medium">{item.display_symbol}</span>
+                <span className="truncate text-xs text-text-muted">{item.company_name}</span>
+                <span className="ml-auto text-xs text-text-muted">{item.exchange}</span>
               </button>
             ))}
             <div className="border-t border-border px-4 py-2 text-xs text-text-muted flex items-center gap-1">
@@ -141,14 +168,83 @@ export default function TopBar() {
           <Command size={14} />
           <span className="hidden xl:block text-xs">Palette</span>
         </button>
-        <button className="btn-ghost">
+        <button
+          onClick={() => setAppearanceOpen((open) => !open)}
+          className="btn-ghost"
+          aria-label="Appearance settings"
+          aria-haspopup="dialog"
+          aria-expanded={appearanceOpen}
+          title="Appearance settings"
+        >
           <Settings size={14} />
         </button>
-        <div className="flex items-center gap-2 glass px-3 py-1.5 rounded-lg cursor-pointer hover:bg-surface-hover transition-colors">
-          <div className="w-6 h-6 rounded-full bg-accent flex items-center justify-center text-xs font-bold">Q</div>
-          <ChevronDown size={12} className="text-text-muted" />
-        </div>
+        {authUser ? (
+          <div className="flex items-center gap-2">
+            <div className="hidden xl:block text-right">
+              <p className="text-xs font-medium text-text-primary">{authUser.display_name}</p>
+              <p className="text-[10px] text-text-muted">{authUser.plan ?? 'discover'} · {authUser.role}</p>
+            </div>
+            <button onClick={onLogout} title={`Sign out ${authUser.email}`} className="btn-ghost h-8 px-2"><LogOut size={14} /></button>
+          </div>
+        ) : (
+          <div className="flex items-center gap-2 glass px-3 py-1.5 rounded-lg text-xs text-text-muted">
+            <div className="w-6 h-6 rounded-full bg-accent flex items-center justify-center text-xs font-bold text-white">G</div>
+            Guest
+          </div>
+        )}
       </div>
+
     </header>
+    {appearanceOpen && createPortal(
+        <section role="dialog" aria-label="Appearance settings" className="appearance-popover fixed right-3 top-16 z-[70] w-[min(20rem,calc(100vw-1.5rem))] border border-border p-4 text-text-primary backdrop-blur-xl">
+          <div className="mb-4 flex items-center justify-between">
+            <div>
+              <p className="text-sm font-semibold">Appearance</p>
+              <p className="mt-0.5 text-[11px] text-text-muted">Personalize your research desk</p>
+            </div>
+            <button onClick={() => setAppearanceOpen(false)} className="btn-ghost h-8 w-8 p-0" aria-label="Close appearance settings"><X size={14} /></button>
+          </div>
+
+          <div>
+            <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-text-muted">Canvas</p>
+            <div className="grid grid-cols-2 gap-2">
+              {([
+                { id: 'night', label: 'Night', icon: Moon },
+                { id: 'day', label: 'Day', icon: Sun },
+              ] as const).map(({ id, label, icon: Icon }) => (
+                <button
+                  key={id}
+                  onClick={() => setAppearance({ theme: id as AppearanceTheme })}
+                  aria-pressed={appearance.theme === id}
+                  className={`flex h-10 items-center justify-center gap-2 border text-xs transition-colors ${appearance.theme === id ? 'border-accent bg-accent-dim text-accent' : 'border-border text-text-secondary hover:border-border-bright'}`}
+                >
+                  <Icon size={13} /> {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="mt-4">
+            <p className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-text-muted">Signal color</p>
+            <div className="flex items-center justify-between gap-2">
+              {ACCENTS.map(({ id, label, color }) => (
+                <button
+                  key={id}
+                  onClick={() => setAppearance({ accent: id })}
+                  aria-label={`${label} accent`}
+                  aria-pressed={appearance.accent === id}
+                  title={label}
+                  className={`flex h-9 w-9 items-center justify-center rounded-full border-2 transition-transform hover:scale-110 ${appearance.accent === id ? 'border-text-primary scale-110' : 'border-transparent'}`}
+                >
+                  <span className="h-5 w-5 rounded-full" style={{ backgroundColor: color }} />
+                </button>
+              ))}
+            </div>
+          </div>
+          <p className="mt-3 text-[10px] text-text-muted">Saved on this device.</p>
+        </section>,
+        document.body,
+      )}
+    </>
   )
 }

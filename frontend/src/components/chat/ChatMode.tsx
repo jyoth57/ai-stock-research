@@ -1,7 +1,9 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { Bot, Send, User, Loader2, BarChart3, Download, RefreshCw, Sparkles, ChevronDown } from 'lucide-react'
+import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { Bot, Send, User, Loader2, BarChart3, Download, RefreshCw, Sparkles, ChevronDown, Coins } from 'lucide-react'
+import UsageTab from '@/components/chat/UsageTab'
 import { useStore, ChatMessage } from '@/store'
-import { postChat } from '@/services/api'
+import { fetchChatStatus, postChat } from '@/services/api'
 import ReactMarkdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import { BarChart, Bar, LineChart, Line, XAxis, YAxis, Tooltip, ResponsiveContainer, Cell } from 'recharts'
@@ -22,8 +24,15 @@ export default function ChatMode() {
   const { chatHistory, addMessage, clearChat } = useStore()
   const [input, setInput] = useState('')
   const [loading, setLoading] = useState(false)
+  const [activeTab, setActiveTab] = useState<'assistant' | 'usage'>('assistant')
   const bottomRef = useRef<HTMLDivElement>(null)
   const inputRef = useRef<HTMLTextAreaElement>(null)
+  const queryClient = useQueryClient()
+  const { data: chatStatus } = useQuery({
+    queryKey: ['chat-status'],
+    queryFn: fetchChatStatus,
+    staleTime: 0,
+  })
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -38,6 +47,7 @@ export default function ChatMode() {
     try {
       const history = chatHistory.map((m) => ({ role: m.role, content: m.content }))
       const res = await postChat(text, history)
+      void queryClient.invalidateQueries({ queryKey: ['chat-status'] })
       addMessage({
         id: (Date.now() + 1).toString(),
         role: 'assistant',
@@ -45,9 +55,9 @@ export default function ChatMode() {
         timestamp: new Date(),
         data: res.data,
         charts: res.charts,
-        sql: res.sql,
       })
     } catch {
+      void queryClient.invalidateQueries({ queryKey: ['chat-status'] })
       addMessage({
         id: (Date.now() + 1).toString(),
         role: 'assistant',
@@ -57,7 +67,7 @@ export default function ChatMode() {
     } finally {
       setLoading(false)
     }
-  }, [chatHistory, loading, addMessage])
+  }, [chatHistory, loading, addMessage, queryClient])
 
   const handleKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(input) }
@@ -73,18 +83,38 @@ export default function ChatMode() {
           </div>
           <div>
             <h2 className="text-sm font-semibold text-text-primary">AI Research Assistant</h2>
-            <p className="text-xs text-text-muted">Powered by LLM + SQL + ML • Context-aware</p>
+            <p className={clsx('text-xs', chatStatus?.configured ? 'text-bull' : 'text-gold')}>
+              {chatStatus
+                ? chatStatus.mode === 'model_error'
+                  ? `${chatStatus.provider} issue: ${chatStatus.last_error_code ?? 'request failed'} · local fallback`
+                  : chatStatus.configured
+                    ? `${chatStatus.provider} configured · ${chatStatus.model}`
+                    : `${chatStatus.provider} not configured · local fallback`
+                : 'Checking model configuration…'}
+            </p>
           </div>
         </div>
-        {chatHistory.length > 0 && (
-          <button onClick={clearChat} className="btn-ghost flex items-center gap-1.5 text-xs">
-            <RefreshCw size={12} /> New conversation
-          </button>
-        )}
+        <div className="flex items-center gap-2">
+          <div className="flex items-center rounded-md border border-border p-0.5" role="tablist" aria-label="AI workspace">
+            <button role="tab" aria-selected={activeTab === 'assistant'} onClick={() => setActiveTab('assistant')}
+              className={clsx('rounded px-3 py-1.5 text-xs', activeTab === 'assistant' ? 'bg-accent-dim text-accent' : 'text-text-muted hover:text-text-primary')}>
+              Assistant
+            </button>
+            <button role="tab" aria-selected={activeTab === 'usage'} onClick={() => setActiveTab('usage')}
+              className={clsx('flex items-center gap-1.5 rounded px-3 py-1.5 text-xs', activeTab === 'usage' ? 'bg-accent-dim text-accent' : 'text-text-muted hover:text-text-primary')}>
+              <Coins size={12} /> Usage
+            </button>
+          </div>
+          {activeTab === 'assistant' && chatHistory.length > 0 && (
+            <button onClick={clearChat} className="btn-ghost flex items-center gap-1.5 text-xs">
+              <RefreshCw size={12} /> New conversation
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto px-6 py-4 space-y-6">
+      {activeTab === 'usage' ? <UsageTab /> : <div className="flex-1 overflow-y-auto px-6 py-4 space-y-6">
         {chatHistory.length === 0 ? (
           <EmptyState onSuggest={send} />
         ) : (
@@ -103,10 +133,10 @@ export default function ChatMode() {
           </div>
         )}
         <div ref={bottomRef} />
-      </div>
+      </div>}
 
       {/* Input */}
-      <div className="px-6 py-4 border-t border-border flex-shrink-0">
+      {activeTab === 'assistant' && <div className="px-6 py-4 border-t border-border flex-shrink-0">
         <div className="glass rounded-2xl p-3 flex items-end gap-3 focus-within:border-accent border border-border transition-all">
           <textarea
             ref={inputRef}
@@ -132,9 +162,9 @@ export default function ChatMode() {
           </button>
         </div>
         <p className="text-xs text-text-muted text-center mt-2">
-          AI can run SQL, generate charts, train models, and explain results in plain English.
+          Research views use available data and are not personalized investment advice.
         </p>
-      </div>
+      </div>}
     </div>
   )
 }
@@ -182,34 +212,29 @@ function MessageBubble({ msg }: { msg: ChatMessage }) {
 
       {/* Bubble */}
       <div className={clsx(
-        'max-w-[80%] rounded-2xl px-4 py-3 space-y-3',
+        'min-w-0 max-w-[calc(100%-2.75rem)] rounded-2xl px-4 py-3 space-y-3',
         isUser
-          ? 'bg-accent-dim border border-accent/20 rounded-tr-none'
-          : 'glass rounded-tl-none'
+          ? 'bg-accent-dim border border-accent/20 rounded-tr-none sm:max-w-[80%]'
+          : 'glass rounded-tl-none w-full max-w-[52rem]'
       )}>
-        <div className={clsx('text-sm prose prose-invert max-w-none', isUser && 'text-accent')}>
-          <ReactMarkdown remarkPlugins={[remarkGfm]}>{msg.content}</ReactMarkdown>
+        <div className={clsx('chat-markdown text-sm', isUser && 'text-accent')}>
+          <ReactMarkdown
+            remarkPlugins={[remarkGfm]}
+            components={{ table: ({ node: _node, ...props }) => <div className="overflow-x-auto"><table {...props} /></div> }}
+          >{msg.content}</ReactMarkdown>
         </div>
 
-        {/* Generated SQL */}
-        {msg.sql && (
-          <details className="rounded-xl border border-border overflow-hidden">
-            <summary className="px-3 py-2 text-xs text-text-muted cursor-pointer hover:bg-surface-hover flex items-center gap-1.5">
-              <span className="text-accent font-mono">SQL</span> View generated query
+        {((Array.isArray(msg.data) && msg.data.length > 0) || (msg.charts && msg.charts.length > 0)) && (
+          <details className="border-t border-border pt-3">
+            <summary className="cursor-pointer text-xs font-medium text-text-secondary hover:text-text-primary">
+              Supporting data and charts
             </summary>
-            <pre className="px-3 py-2 text-xs font-mono text-gold bg-bg-100 overflow-x-auto">{msg.sql}</pre>
+            <div className="mt-3 space-y-3 min-w-0">
+              {Array.isArray(msg.data) && msg.data.length > 0 && <DataTable data={msg.data as Record<string, unknown>[]} />}
+              {(msg.charts as ChartSpec[] | undefined)?.map((chart, index) => <MiniChart key={index} spec={chart} />)}
+            </div>
           </details>
         )}
-
-        {/* Attached data table */}
-        {msg.data && Array.isArray(msg.data) && msg.data.length > 0 && (
-          <DataTable data={msg.data as Record<string, unknown>[]} />
-        )}
-
-        {/* Attached charts */}
-        {msg.charts && (msg.charts as ChartSpec[]).map((c, i) => (
-          <MiniChart key={i} spec={c as ChartSpec} />
-        ))}
 
         <p className="text-xs text-text-muted">{new Date(msg.timestamp).toLocaleTimeString()}</p>
       </div>

@@ -1,4 +1,4 @@
-.PHONY: install install-dev run-api run-dashboard test test-cov lint format type-check clean docker-up docker-down docker-build migrate
+.PHONY: install install-dev run-api run-dashboard refresh-stock-universe test test-cov lint format type-check clean docker-up docker-down docker-build migrate
 
 # ── Setup ─────────────────────────────────────────────────────────────────────
 install:
@@ -14,6 +14,9 @@ run-api:
 
 run-dashboard:
 	streamlit run src/dashboard/app.py --server.port 8501
+
+refresh-stock-universe:
+	python -m src.ingestion.stock_universe
 
 # ── Data pipeline ─────────────────────────────────────────────────────────────
 ingest:

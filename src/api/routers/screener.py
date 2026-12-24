@@ -1,6 +1,9 @@
 """screener router — instant SQL query against DuckDB signals table"""
 from __future__ import annotations
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from src.api.dependencies.entitlements import require_plan
+from src.api.services.stock_filter import annotate_stocks, only_stocks
+from src.api.serialization import dataframe_records
 from src.database.duckdb_store import get_store
 
 router = APIRouter(tags=["screener"])
@@ -15,20 +18,35 @@ def scan(
     big_mover:     bool  = Query(False),
     min_score:     float = Query(0),
     min_vol_ratio: float = Query(0),
+    include_breakout_context: bool = Query(False),
 ):
-    df = get_store().get_signals(
-        volume_spike=volume_spike,
+    store = get_store()
+    df = store.get_signals(
+        volume_spike=False,
         above_50dma=above_50dma,
         near_high=near_high,
-        breakout=breakout,
+        breakout=False,
         big_mover=big_mover,
         min_score=min_score,
-        min_vol_ratio=min_vol_ratio,
+        min_vol_ratio=0,
     )
-    return df.to_dict(orient="records")
+    df = only_stocks(df)
+    if include_breakout_context and not {"as_of", "breakout_level"}.issubset(df.columns):
+        candidate_symbols = df.loc[df["breakout"].fillna(False), "symbol"].astype(str).tolist()
+        context = store.get_breakout_context(candidate_symbols)
+        if not context.empty:
+            df = df.drop(columns=[column for column in context.columns if column != "symbol" and column in df])
+            df = df.merge(context, on="symbol", how="left", validate="many_to_one")
+    if volume_spike:
+        df = df[df["volume_spike"]]
+    if breakout:
+        df = df[df["breakout"]]
+    if min_vol_ratio:
+        df = df[df["volume_ratio"] >= min_vol_ratio]
+    return dataframe_records(annotate_stocks(df))
 
 
-@router.get("/scan/extended")
+@router.get("/scan/extended", dependencies=[Depends(require_plan("edge"))])
 def scan_extended(
     trend:            str   = Query(None, description="Filter by trend_classification"),
     grade:            str   = Query(None, description="Filter by technical_grade (A/B/C/D/F)"),
@@ -65,5 +83,5 @@ def scan_extended(
             status_code=503,
             detail=str(exc),
         ) from exc
-    return df.to_dict(orient="records")
+    return dataframe_records(annotate_stocks(only_stocks(df)))
 

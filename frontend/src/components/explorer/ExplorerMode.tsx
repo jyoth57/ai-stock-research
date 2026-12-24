@@ -1,8 +1,9 @@
-import { useState, useEffect, useRef } from 'react'
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { fetchOHLCV, fetchStockSignals } from '@/services/api'
+import PriceTab from '@/components/explorer/PriceTab'
+import { NewsFeed } from '@/components/news/NewsMode'
 import { useStore } from '@/store'
-import { createChart, ColorType, CrosshairMode } from 'lightweight-charts'
 import {
   TrendingUp, BarChart3, DollarSign, FileText, Users, Megaphone,
   Star, StarOff, Bot, Activity, AlertTriangle, ArrowLeft,
@@ -54,6 +55,9 @@ export default function ExplorerMode() {
   const lastRow = ohlcv[ohlcv.length - 1] as Record<string, number> | undefined
   const prevRow = ohlcv[ohlcv.length - 2] as Record<string, number> | undefined
   const change = lastRow && prevRow ? ((lastRow.Close - prevRow.Close) / prevRow.Close) * 100 : 0
+  const displaySymbol = String(signals?.display_symbol ?? selectedStock)
+  const exchange = String(signals?.exchange ?? (selectedStock.startsWith('BSE_') ? 'BSE' : 'NSE'))
+  const companyName = String(signals?.company_name ?? '')
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -65,11 +69,11 @@ export default function ExplorerMode() {
 
         <div className="flex-1">
           <div className="flex items-center gap-3">
-            <h2 className="text-xl font-bold text-text-primary">{selectedStock}</h2>
-            <span className="tag-accent">NSE</span>
+            <h2 className="text-xl font-bold text-text-primary">{displaySymbol}</h2>
+            <span className="tag-accent">{exchange}</span>
             <span className="tag-accent text-xs">EQ</span>
           </div>
-          <p className="text-xs text-text-muted mt-0.5">National Stock Exchange of India</p>
+          <p className="text-xs text-text-muted mt-0.5">{companyName || (exchange === 'BSE' ? 'BSE-listed company' : 'National Stock Exchange of India')}</p>
         </div>
 
         {lastRow && (
@@ -128,78 +132,12 @@ export default function ExplorerMode() {
       {/* Tab content */}
       <div className="flex-1 overflow-y-auto p-6">
         {activeTab === 'overview'    && <OverviewTab    symbol={selectedStock} signals={signals} ohlcv={ohlcv} />}
-        {activeTab === 'price'       && <PriceTab       symbol={selectedStock} ohlcv={ohlcv} />}
+        {activeTab === 'price'       && <PriceTab       symbol={selectedStock} />}
         {activeTab === 'technicals'  && <TechnicalsTab  symbol={selectedStock} signals={signals} ohlcv={ohlcv} />}
         {activeTab === 'financials'  && <FinancialsTab  symbol={selectedStock} />}
         {activeTab === 'shareholding'&& <ShareholdingTab symbol={selectedStock} />}
         {activeTab === 'actions'     && <ActionsTab     symbol={selectedStock} />}
         {activeTab === 'ai'          && <AITab          symbol={selectedStock} />}
-      </div>
-    </div>
-  )
-}
-
-// ── Price Chart (TradingView lightweight-charts) ───────────────────────────
-
-function PriceTab({ symbol, ohlcv }: { symbol: string; ohlcv: Record<string, unknown>[] }) {
-  const containerRef = useRef<HTMLDivElement>(null)
-
-  useEffect(() => {
-    if (!containerRef.current || !ohlcv.length) return
-    const chart = createChart(containerRef.current, {
-      layout: { background: { type: ColorType.Solid, color: 'transparent' }, textColor: '#8b96a7' },
-      grid:   { vertLines: { color: 'rgba(255,255,255,0.04)' }, horzLines: { color: 'rgba(255,255,255,0.04)' } },
-      crosshair: { mode: CrosshairMode.Normal },
-      rightPriceScale: { borderColor: 'rgba(255,255,255,0.07)' },
-      timeScale:       { borderColor: 'rgba(255,255,255,0.07)', timeVisible: true },
-      width:  containerRef.current.clientWidth,
-      height: 420,
-    })
-
-    const candles = chart.addCandlestickSeries({
-      upColor: '#00d97e', downColor: '#ff4560',
-      borderUpColor: '#00d97e', borderDownColor: '#ff4560',
-      wickUpColor: '#00d97e', wickDownColor: '#ff4560',
-    })
-
-    const volumeSeries = chart.addHistogramSeries({
-      priceFormat: { type: 'volume' },
-      priceScaleId: 'volume',
-    })
-    chart.priceScale('volume').applyOptions({ scaleMargins: { top: 0.8, bottom: 0 } })
-
-    const candleData = ohlcv.map((d) => ({
-      time: new Date(d.Date as string).toISOString().split('T')[0] as `${number}-${number}-${number}`,
-      open:  d.Open  as number,
-      high:  d.High  as number,
-      low:   d.Low   as number,
-      close: d.Close as number,
-    })).sort((a, b) => a.time.localeCompare(b.time))
-
-    const volData = ohlcv.map((d) => ({
-      time:  new Date(d.Date as string).toISOString().split('T')[0] as `${number}-${number}-${number}`,
-      value: d.Volume as number,
-      color: (d.Close as number) >= (d.Open as number) ? 'rgba(0,217,126,0.4)' : 'rgba(255,69,96,0.4)',
-    })).sort((a, b) => a.time.localeCompare(b.time))
-
-    candles.setData(candleData)
-    volumeSeries.setData(volData)
-    chart.timeScale().fitContent()
-
-    const ro = new ResizeObserver(() => chart.resize(containerRef.current!.clientWidth, 420))
-    ro.observe(containerRef.current)
-    return () => { chart.remove(); ro.disconnect() }
-  }, [ohlcv])
-
-  return (
-    <div className="space-y-4 animate-fade-in">
-      <div className="glass rounded-2xl p-4">
-        <div className="flex items-center justify-between mb-3">
-          <span className="text-xs font-semibold text-text-muted uppercase tracking-wider">
-            {symbol} — Candlestick + Volume
-          </span>
-        </div>
-        <div ref={containerRef} />
       </div>
     </div>
   )
@@ -375,8 +313,13 @@ const FinancialsTab  = ({ symbol }: { symbol: string }) =>
   <PlaceholderTab title="Financials"   icon={DollarSign} message={`Quarterly P&L, Balance Sheet, and Cash Flow for ${symbol}`} />
 const ShareholdingTab = ({ symbol }: { symbol: string }) =>
   <PlaceholderTab title="Shareholding" icon={Users}      message={`Promoter, FII, DII, and Retail holding data for ${symbol}`} />
-const ActionsTab     = ({ symbol }: { symbol: string }) =>
-  <PlaceholderTab title="Corp Actions" icon={Megaphone}  message={`Dividends, Splits, Bonuses, and Announcements for ${symbol}`} />
+const ActionsTab     = ({ symbol }: { symbol: string }) => (
+  <div>
+    <div className="mb-3 flex items-center gap-2 text-sm font-medium text-text-primary"><Megaphone size={15} /> NSE corporate actions</div>
+    <NewsFeed category="actions" marketWide />
+    <p className="mt-2 text-[10px] text-text-muted">Selected stock: {symbol}. NSE RSS currently provides company names without a verified symbol field.</p>
+  </div>
+)
 
 function AITab({ symbol }: { symbol: string }) {
   const { setMode } = useStore()

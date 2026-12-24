@@ -35,15 +35,15 @@ from typing import TYPE_CHECKING
 
 import duckdb
 import pandas as pd
+from src.core.settings import settings
 
 if TYPE_CHECKING:
     from src.technicals.indicators import TechnicalSignals
 
 log = logging.getLogger(__name__)
 
-_PROJECT_ROOT = Path(__file__).resolve().parents[2]
-RAW_DATA_DIR  = _PROJECT_ROOT / "data" / "raw"
-DB_PATH       = _PROJECT_ROOT / "database" / "duckdb" / "quant.db"
+RAW_DATA_DIR  = settings.raw_data_dir
+DB_PATH       = settings.duckdb_path
 DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 # ---------------------------------------------------------------------------
@@ -52,7 +52,7 @@ DB_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 _LOAD_OHLCV_SQL = """
 CREATE OR REPLACE TABLE ohlcv AS
-SELECT
+SELECT DISTINCT
     replace(regexp_extract(filename, '[^/\\\\]+\\.parquet$', 0), '.parquet', '') AS symbol,
     CAST("Date"   AS DATE)    AS date,
     CAST("Open"   AS DOUBLE)  AS open,
@@ -81,13 +81,13 @@ WITH base AS (
         LAG(close, 5)  OVER w AS close_5d,
         LAG(close, 20) OVER w AS close_20d,
         AVG(volume)    OVER (PARTITION BY symbol ORDER BY date
-                             ROWS BETWEEN 21 PRECEDING AND 1 PRECEDING) AS avg_vol_20,
+                     ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING) AS avg_vol_20,
         AVG(close)     OVER (PARTITION BY symbol ORDER BY date
                              ROWS BETWEEN 49 PRECEDING AND CURRENT ROW)  AS sma50,
         MAX(close)     OVER (PARTITION BY symbol ORDER BY date
                              ROWS BETWEEN 251 PRECEDING AND CURRENT ROW) AS high_52w,
         MAX(close)     OVER (PARTITION BY symbol ORDER BY date
-                             ROWS BETWEEN 21 PRECEDING AND 1 PRECEDING)  AS resistance_20d,
+                     ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING)  AS resistance_20d,
         ROW_NUMBER()   OVER (PARTITION BY symbol ORDER BY date DESC)     AS rn
     FROM ohlcv
     WINDOW w AS (PARTITION BY symbol ORDER BY date)
@@ -101,7 +101,9 @@ latest AS (
 )
 SELECT
     symbol,
+    date                                                        AS as_of,
     ROUND(close,  2)                                              AS last_close,
+    ROUND(resistance_20d, 2)                                    AS breakout_level,
     ROUND((close / prev_close   - 1) * 100, 2)                   AS pct_1d,
     ROUND((close / NULLIF(close_5d,  0) - 1) * 100, 2)           AS pct_5d,
     ROUND((close / NULLIF(close_20d, 0) - 1) * 100, 2)           AS pct_20d,
@@ -464,6 +466,19 @@ class DuckDBStore:
         con.execute(_LOAD_OHLCV_SQL.format(glob=glob))
         rows = con.execute("SELECT COUNT(*) FROM ohlcv").fetchone()[0]
         symbols = con.execute("SELECT COUNT(DISTINCT symbol) FROM ohlcv").fetchone()[0]
+        duplicate_keys = con.execute("""
+            SELECT COUNT(*)
+            FROM (
+                SELECT symbol, date
+                FROM ohlcv
+                GROUP BY symbol, date
+                HAVING COUNT(*) > 1
+            )
+        """).fetchone()[0]
+        if duplicate_keys:
+            raise RuntimeError(
+                f"OHLCV data contains {duplicate_keys} conflicting duplicate symbol/date keys"
+            )
         log.info("ohlcv table: %d rows across %d symbols", rows, symbols)
 
         log.info("Computing signals …")
@@ -508,9 +523,9 @@ class DuckDBStore:
         con = self.connect()
 
         # ── Fetch every symbol present in the signals table ─────────────────
-        symbols: list[str] = [
+        symbols = {
             r[0] for r in con.execute("SELECT symbol FROM signals ORDER BY momentum_score DESC").fetchall()
-        ]
+        }
         if not symbols:
             log.warning("build_technicals: signals table is empty — run build() first.")
             return
@@ -538,9 +553,10 @@ class DuckDBStore:
         skipped = 0
 
         log.info("build_technicals: computing indicators for %d symbols …", len(symbols))
-        for symbol in symbols:
+        for symbol, grp in raw.groupby("symbol", sort=False):
+            if symbol not in symbols:
+                continue
             try:
-                grp = raw.loc[raw["symbol"] == symbol].copy()
                 grp = grp.set_index("Date")
                 if len(grp) < 250:
                     skipped += 1
@@ -618,6 +634,52 @@ class DuckDBStore:
             return False
 
     # ── Queries ────────────────────────────────────────────────────────────
+
+    def get_data_as_of(self) -> str | None:
+        """Return the latest stored OHLCV session date, or None when empty."""
+        row = self.connect().execute("SELECT MAX(date) FROM ohlcv").fetchone()
+        return row[0].isoformat() if row and row[0] else None
+
+    def get_breakout_context(self, symbols: list[str]) -> pd.DataFrame:
+        """Calculate current breakout context from the latest stored candles."""
+        if not symbols:
+            return pd.DataFrame(columns=["symbol", "as_of", "last_close", "breakout_level", "volume_ratio", "breakout", "volume_spike"])
+
+        placeholders = ", ".join("?" for _ in symbols)
+        params = [symbol.upper() for symbol in symbols]
+        return self.connect().execute(f"""
+            WITH ranked AS (
+                SELECT symbol, date, close, volume,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS recent_rank
+                FROM ohlcv
+                WHERE UPPER(TRIM(symbol)) IN ({placeholders})
+            ),
+            recent AS (
+                SELECT symbol, date, close, volume
+                FROM ranked
+                WHERE recent_rank <= 21
+            ),
+            measured AS (
+                SELECT symbol, date, close, volume,
+                       MAX(close) OVER (
+                           PARTITION BY symbol ORDER BY date
+                           ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING
+                       ) AS breakout_level,
+                       AVG(volume) OVER (
+                           PARTITION BY symbol ORDER BY date
+                           ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING
+                       ) AS avg_volume_20,
+                       ROW_NUMBER() OVER (PARTITION BY symbol ORDER BY date DESC) AS latest_rank
+                FROM recent
+            )
+            SELECT symbol, date AS as_of, ROUND(close, 2) AS last_close,
+                   ROUND(breakout_level, 2) AS breakout_level,
+                   ROUND(volume / NULLIF(avg_volume_20, 0), 2) AS volume_ratio,
+                   close > NULLIF(breakout_level, 0) AS breakout,
+                   volume / NULLIF(avg_volume_20, 0) >= 2 AS volume_spike
+            FROM measured
+            WHERE latest_rank = 1
+        """, params).df()
 
     def get_signals(
         self,
@@ -717,9 +779,42 @@ class DuckDBStore:
             "SELECT DISTINCT symbol FROM ohlcv ORDER BY symbol"
         ).fetchall()]
 
-    def execute_sql(self, sql: str) -> pd.DataFrame:
-        """Run arbitrary SQL — used by the Workbench."""
+    def get_sector_data(self, stock_symbols: list[str] | None = None) -> pd.DataFrame:
         con = self.connect()
+        if stock_symbols is not None and not stock_symbols:
+            return pd.DataFrame(columns=["name", "size", "avg_pct"])
+        symbol_filter = ""
+        params: list[str] = []
+        if stock_symbols is not None:
+            symbol_filter = "WHERE UPPER(TRIM(s.symbol)) IN (" + ", ".join("?" for _ in stock_symbols) + ")"
+            params = [symbol.upper() for symbol in stock_symbols]
+        tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+        if "sector_map" not in tables:
+            return con.execute(f"""
+                SELECT 'Other' AS name, COUNT(DISTINCT s.symbol) AS size,
+                       ROUND(AVG(pct_1d), 2) AS avg_pct
+                FROM signals s
+                {symbol_filter}
+            """, params).df()
+
+        return con.execute(f"""
+            SELECT COALESCE(NULLIF(TRIM(sm.sector), ''), 'Other') AS name,
+                   COUNT(DISTINCT s.symbol) AS size,
+                   ROUND(AVG(s.pct_1d), 2) AS avg_pct
+            FROM signals s
+            LEFT JOIN sector_map sm
+              ON UPPER(TRIM(sm.symbol)) = UPPER(TRIM(s.symbol))
+            {symbol_filter}
+            GROUP BY 1
+            ORDER BY size DESC, name
+        """, params).df()
+
+    def execute_sql(self, sql: str) -> pd.DataFrame:
+        """Execute a single read-only SELECT for research chat."""
+        con = self.connect()
+        statements = con.extract_statements(sql)
+        if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
+            raise ValueError("Only one SELECT statement is allowed")
         return con.execute(sql).df()
 
     def get_signal_row(self, symbol: str) -> dict | None:
@@ -745,5 +840,5 @@ _store: DuckDBStore | None = None
 def get_store() -> DuckDBStore:
     global _store
     if _store is None:
-        _store = DuckDBStore()
+        _store = DuckDBStore(read_only=False)
     return _store

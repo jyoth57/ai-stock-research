@@ -29,6 +29,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from difflib import get_close_matches
 from typing import Any
 
 import pandas as pd
@@ -43,7 +44,7 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 
 DB_SCHEMA = """
-You have access to a DuckDB database with three tables:
+You have access to a DuckDB database with these core tables and view:
 
 TABLE: ohlcv
   symbol   TEXT     -- NSE symbol
@@ -101,6 +102,16 @@ TABLE: sector_map
   symbol TEXT
   sector TEXT
 
+VIEW: extended_signals
+    Latest deterministic technical indicators joined to signals, including
+    trend_classification, technical_grade, RSI, MACD, ADX, ATR, entry/stop/targets.
+
+DATA LIMITS
+    There are no verified financial statements or valuation tables connected.
+    Do not invent ROE, debt, revenue growth, earnings, fair value, or fundamentals.
+    There is no native Weinstein-stage column; use 30-week trend evidence only if
+    the query provides sufficient OHLCV history, otherwise say stage is uncertain.
+
 Use signals for current metrics. Use ohlcv for historical analysis.
 DuckDB SQL syntax. Dates: DATE '2026-04-16'.
 """
@@ -109,8 +120,8 @@ DuckDB SQL syntax. Dates: DATE '2026-04-16'.
 # System prompt
 # ---------------------------------------------------------------------------
 
-SYSTEM_PROMPT = f"""You are QuantAI, a quantitative stock screening assistant for NSE India research.
-You run SQL queries and present data. You do NOT give investment advice or recommendations.
+SYSTEM_PROMPT = f"""You are QuantAI, an Indian-equity research assistant. A separate application step
+executes your SQL and then asks you to interpret the actual returned data.
 
 DATABASE SCHEMA (DuckDB):
 {DB_SCHEMA}
@@ -124,20 +135,53 @@ DUCKDB DATE SYNTAX (use exactly):
   CAST('2026-07-01' AS DATE)      -- literal date
   LAG(close, 5) OVER (PARTITION BY symbol ORDER BY date)  -- 5-row lag
 
-YOUR ONLY JOB:
-- Translate the user's screening request into a SQL query
-- Run it and present the results as a data table
-- Add a brief factual note about what the data shows
+TASK:
+- For a data question, produce exactly one read-only DuckDB SELECT query in a ```sql block.
+- Do not include an explanation, summary, recommendation, or other prose with the query.
+- For greetings or general concepts that need no market data, answer naturally without SQL.
+- Use only tables and columns listed in the schema. Never invent fundamental fields.
+- Return enough columns to answer the user (usually symbol, price/date, relevant metrics, and risk).
+- For individual stock analyses, use that exact ticker and include available current technical metrics.
+- If a user asks for an investment recommendation, gather the evidence; the next step will provide
+    an evidence-based research view, not personalized financial advice.
 
 STRICT RULES:
-1. NEVER refuse a data/screening question. Always write SQL.
-2. Questions about "likely to move", "candidates", "setup" = momentum screening query. Always answer with SQL.
-3. Write ONE SQL query in ```sql ... ``` block. Then 2-3 factual sentences. STOP.
-4. Conceptual questions: max 100 words. STOP.
-5. Never say "I can't", "I'm sorry". You screen data, not predict.
-6. SQL: LIMIT 30. Use signals for current, ohlcv for history.
-7. Total response under 300 words.
-8. For historical backtests: use LAG/LEAD window functions on ohlcv, not DATE_ADD.
+1. Never print SQL outside the single fenced SQL block for data questions.
+2. Never claim a query returned data before it has executed.
+3. Use signals for current metrics and ohlcv for historical analysis.
+4. Limit broad scans to 30 rows; individual symbol queries may return one row.
+5. For historical periods, use LAG/LEAD over ohlcv trading rows.
+6. Do not output chain-of-thought or hidden reasoning.
+"""
+
+ANSWER_SYSTEM_PROMPT = """You are QuantAI, an Indian-equity research assistant. Answer the user's question directly
+using only the supplied query results and context. The SQL has already been executed; never output
+SQL, code, JSON, or implementation details.
+
+For a broad stock overview, write a readable research note for a non-specialist. Start with the
+stock name or ticker, the latest market-data date, and a short direct assessment. Then use short
+sections for the positive evidence, risks, trend stage if supplied, missing fundamentals/valuation,
+and what to investigate next. Explain the significance of the strongest few figures in plain
+language rather than enumerating every indicator. Prefer short paragraphs and a few bullets; avoid
+large tables, repeated conclusions, jargon, and long lists of scores. Use actual blank lines between
+Markdown headings, paragraphs, and lists. Include more detail when the question specifically asks
+for it, but do not add sections whose evidence is unavailable.
+Balance positive and negative evidence, and distinguish what is known from what needs checking.
+Tailor depth and sections to the question; for a follow-up, answer it directly instead of repeating
+the entire overview. Use prior conversation only to resolve context, never as evidence of market facts.
+Explain that a stage estimate is based on 150 trading sessions (roughly 30 weeks, not 3 months),
+and is a proxy rather than a confirmed weekly classification.
+State that fundamentals and valuation are unavailable if no verified financial fields are supplied.
+For a buy question give a cautious, non-personalized research stance, explain missing evidence,
+and distinguish a watchlist candidate from a buy decision.
+
+Do not invent prices, metrics, company descriptions, news, sources, images, or facts. Never imply
+that data is current beyond the supplied date. Do not infer a trend from a single session's volume
+or ATR, invent comparisons or targets, or label an unverified sector as a peer group. RSI indicates
+momentum and possible overextension, not a guaranteed reversal. Internal scores and probabilities
+are screening estimates, not predictions, expected returns, or independently verified facts.
+Use clear Markdown, avoid code and implementation details, and suggest one relevant follow-up question.
+If evidence is insufficient, explain exactly what is missing rather than filling gaps with guesses.
 """
 
 # ---------------------------------------------------------------------------
@@ -182,11 +226,36 @@ class ChatEngine:
         except Exception as exc:
             return pd.DataFrame(), str(exc)
 
+    def _normalize_symbol_filters(self, sql: str) -> tuple[str, list[tuple[str, str]]]:
+        """Correct close ticker spellings only inside symbol equality filters."""
+        symbols = self._store.get_symbols()
+        symbol_set = {symbol.upper() for symbol in symbols}
+        aliases = {"FORCEMOTOR": "FORCEMOT", "FORCEMOTORS": "FORCEMOT"}
+        corrections: list[tuple[str, str]] = []
+
+        def replace_symbol(match: re.Match[str]) -> str:
+            requested = match.group(3).strip().upper()
+            if requested in symbol_set:
+                return match.group(0)
+            candidate = aliases.get(requested)
+            if candidate not in symbol_set:
+                possible = get_close_matches(requested, list(symbol_set), n=1, cutoff=0.88)
+                candidate = possible[0] if possible else None
+            if not candidate:
+                return match.group(0)
+            corrections.append((requested, candidate))
+            return f"{match.group(1)}{match.group(2)}{candidate}{match.group(2)}"
+
+        pattern = re.compile(r"(\bsymbol\s*=\s*)(['\"])([^'\"]+)\2", re.IGNORECASE)
+        return pattern.sub(replace_symbol, sql), corrections
+
     def _df_to_chart_spec(self, df: pd.DataFrame, question: str) -> list[dict]:
         """Generate a simple chart spec from the result DataFrame."""
         charts = []
         # If there's a symbol column + one numeric column, make a bar chart
         if "symbol" in df.columns:
+            if df["symbol"].nunique() < 2 or df["symbol"].duplicated().any():
+                return []
             num_cols = [c for c in df.columns if df[c].dtype in ("float64", "int64") and c != "symbol"]
             if num_cols:
                 val_col = num_cols[0]
@@ -245,7 +314,7 @@ LIMIT 30
         """
         Process a user question. Returns:
           { "answer": str, "data": list[dict], "charts": list[dict], "sql": str|None }
-        Single LLM call: model writes SQL + explanation together.
+                Data questions use separate planning and interpretation calls.
         """
         try:
             return self._ask_inner(question, history)
@@ -270,57 +339,168 @@ LIMIT 30
             "content": f"{self._market_summary()}\n\nScreening request: {reframed}",
         })
 
-        log.info("ChatEngine: calling LLM — %s", question[:80])
+        log.info("ChatEngine: planning query — %s", question[:80])
         try:
-            llm_reply = self._llm.chat(messages, temperature=0.0)
+            llm_reply, usage = self._llm.chat_with_usage(messages, temperature=0.0)
         except Exception as exc:
             return {"answer": f"⚠️ LLM error: {exc}", "data": [], "charts": [], "sql": None}
 
-        # If the model refused, fall back to a direct momentum screen
-        refusal_phrases = ["i'm sorry", "i cannot", "i can't", "i don't provide",
-                           "not able to", "unable to", "apologize"]
-        if any(p in llm_reply.lower()[:120] for p in refusal_phrases):
-            log.warning("LLM refused — running hardcoded momentum screen")
-            return self._momentum_screen_fallback(question)
-
-        # Extract and run SQL if the model produced one
         sql = self._extract_sql(llm_reply)
-        result_df = pd.DataFrame()
+        if not sql:
+            answer = _clean_model_answer(llm_reply)
+            return {"answer": answer or "I couldn't form a useful answer. Try naming an NSE ticker or metric.",
+                    "data": [], "charts": [], "sql": None, "usage": usage}
 
-        if sql:
-            result_df, sql_error = self._run_sql(sql)
-            log.info("SQL → %d rows  (error: %s)", len(result_df), sql_error)
+        sql, symbol_corrections = self._normalize_symbol_filters(sql)
+        result_df, query_error = self._run_sql(sql)
+        log.info("Internal research query returned %d rows (error=%s)", len(result_df), bool(query_error))
 
-            # Auto-fix: send the error back to the LLM once
-            if sql_error:
-                fix_messages = messages + [
-                    {"role": "assistant", "content": llm_reply},
-                    {"role": "user",
-                     "content": f"The SQL failed:\n{sql_error}\nFix the SQL using correct DuckDB syntax and try again."},
-                ]
-                try:
-                    fixed_reply = self._llm.chat(fix_messages, temperature=0.0)
-                    fixed_sql = self._extract_sql(fixed_reply)
-                    if fixed_sql:
-                        result_df, sql_error2 = self._run_sql(fixed_sql)
-                        if not sql_error2:
-                            llm_reply = fixed_reply
-                            sql = fixed_sql
-                        else:
-                            llm_reply += f"\n\n> ⚠️ SQL error: `{sql_error2}`"
-                    else:
-                        llm_reply += f"\n\n> ⚠️ SQL error: `{sql_error}`"
-                except Exception:
-                    llm_reply += f"\n\n> ⚠️ SQL error: `{sql_error}`"
+        if query_error:
+            repair_messages = [
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "assistant", "content": llm_reply},
+                {"role": "user", "content": (
+                    f"User request: {question}\nThe internal query failed with: {query_error}\n"
+                    "Return only a corrected read-only DuckDB SELECT query in a sql code block."
+                )},
+            ]
+            try:
+                repaired_reply, repair_usage = self._llm.chat_with_usage(repair_messages, temperature=0.0)
+                usage = _combine_usage(usage, repair_usage)
+                repaired_sql = self._extract_sql(repaired_reply)
+                if repaired_sql:
+                    repaired_sql, repaired_corrections = self._normalize_symbol_filters(repaired_sql)
+                    repaired_df, query_error = self._run_sql(repaired_sql)
+                    if not query_error:
+                        sql, result_df = repaired_sql, repaired_df
+                        symbol_corrections.extend(repaired_corrections)
+            except Exception as exc:
+                log.warning("Internal query repair failed: %s", type(exc).__name__)
 
-        charts = self._df_to_chart_spec(result_df, question) if not result_df.empty else []
+        if query_error:
+            return {
+                "answer": "I couldn't retrieve the requested market data. Check the ticker or narrow the request and try again.",
+                "data": [], "charts": [], "sql": None, "usage": usage,
+            }
+        if result_df.empty:
+            return {
+                "answer": "I checked the available market data, but no rows matched this request. Try a different ticker, period, or threshold.",
+                "data": [], "charts": [], "sql": None, "usage": usage,
+            }
 
-        return {
-            "answer": llm_reply,
-            "data":   result_df.to_dict(orient="records") if not result_df.empty else [],
-            "charts": charts,
-            "sql":    sql,
+        records = json.loads(result_df.head(30).to_json(orient="records", date_format="iso"))
+        stage_context = None
+        signal_context = None
+        market_as_of = records[0].get("date") or records[0].get("as_of")
+        symbols = list(dict.fromkeys(str(row.get("symbol", "")) for row in records if row.get("symbol")))
+        is_stock_overview = len(symbols) == 1 and any(term in question.lower() for term in (
+            "stock", "about", "analy", "review", "stage", "weinstein", "buy", "fundamental",
+        ))
+        if is_stock_overview:
+            symbol = symbols[0]
+            try:
+                if hasattr(self._store, "get_signal_row"):
+                    signal_context = self._store.get_signal_row(symbol)
+                if hasattr(self._store, "get_ohlcv"):
+                    from src.technicals.weinstein import estimate_weinstein_stage
+                    candles = self._store.get_ohlcv(symbol)
+                    stage_context = estimate_weinstein_stage(candles)
+                    if not candles.empty and "Date" in candles:
+                        market_as_of = str(candles["Date"].iloc[-1])
+            except Exception:
+                log.exception("Could not load additional stock context for %s", symbol)
+
+        corrections_text = ", ".join(f"{old} → {new}" for old, new in symbol_corrections)
+        context_records = records
+        if is_stock_overview and not any(term in question.lower() for term in (
+            "score", "probability", "reward", "risk ratio", "atr", "all metrics", "volume trend",
+        )):
+            overview_fields = {
+                "symbol", "date", "last_close", "pct_1d", "pct_5d", "pct_20d", "rsi_14",
+                "volume_ratio", "above_50dma", "pct_above_50dma", "near_52w_high",
+                "pct_from_52w_high", "breakout",
+            }
+            context_records = [{key: value for key, value in records[0].items() if key in overview_fields}]
+            if signal_context:
+                signal_context = {key: value for key, value in signal_context.items() if key in overview_fields}
+
+        result_context = {
+            "user_question": question,
+            "market_as_of": str(market_as_of or "unknown"),
+            "ticker_resolution": corrections_text or None,
+            "fundamental_data_available": False,
+            "recent_conversation_for_context_only": history[-4:],
+            "latest_technical_signals": signal_context,
+            "technical_stage_estimate": stage_context,
+            "evidence_notes": (
+                "volume_ratio compares the latest session only with its recent average; "
+                "a 150-session moving average represents roughly 30 weeks of trading."
+            ),
+            "query_results": context_records,
         }
+        answer_messages = [
+            {"role": "system", "content": ANSWER_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(result_context, ensure_ascii=False, default=str)},
+        ]
+        try:
+            answer_text, answer_usage = self._llm.chat_with_usage(answer_messages, temperature=0.1)
+            usage = _combine_usage(usage, answer_usage)
+            answer = _clean_model_answer(answer_text) or _local_result_summary(records)
+        except Exception as exc:
+            log.warning("Result interpretation failed: %s", type(exc).__name__)
+            answer = _local_result_summary(records)
+
+        if corrections_text:
+            answer = f"Ticker matched to {corrections_text}.\n\n{answer}"
+        charts = self._df_to_chart_spec(result_df, question)
+        return {"answer": answer, "data": records, "charts": charts, "sql": None, "usage": usage}
+
+
+def _combine_usage(first: dict[str, Any], second: dict[str, Any]) -> dict[str, Any]:
+    combined = dict(first)
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        combined[key] = int(first.get(key, 0) or 0) + int(second.get(key, 0) or 0)
+    for key in ("input_cost_usd", "output_cost_usd", "total_cost_usd"):
+        combined[key] = first.get(key) + second.get(key) if first.get(key) is not None and second.get(key) is not None else None
+    combined["usage_source"] = "estimated" if "estimated" in (first.get("usage_source"), second.get("usage_source")) else "provider"
+    combined["cost_status"] = "configured" if combined["total_cost_usd"] is not None else "rate_not_configured"
+    return combined
+
+
+def _clean_model_answer(text: str) -> str:
+    text = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    text = re.sub(r"(?im)^\s*(?:sql|query)\s*:\s*.*$", "", text)
+    text = text.strip()
+    if re.match(r"(?is)^\s*(select|with)\b", text):
+        return ""
+    return re.sub(r"\n{3,}", "\n\n", text)
+
+
+def _local_result_summary(records: list[dict[str, Any]]) -> str:
+    if not records:
+        return "The query returned no matching rows."
+    if len(records) == 1:
+        row = records[0]
+        symbol = row.get("symbol", "The selected stock")
+        close = row.get("last_close", row.get("price"))
+        close_text = f"₹{float(close):,.2f}" if close is not None else "price unavailable"
+        parts = [f"{symbol} is at {close_text} in the latest available data."]
+        for field, label, suffix in (
+            ("pct_1d", "1-day move", "%"),
+            ("pct_20d", "20-day move", "%"),
+            ("rsi_14", "RSI(14)", ""),
+            ("momentum_score", "momentum score", "/100"),
+        ):
+            value = row.get(field)
+            if value is not None:
+                parts.append(f"{label}: {float(value):.1f}{suffix}.")
+        if row.get("stage"):
+            parts.append(f"Stage estimate: {row['stage']}. {row.get('evidence', '')}")
+        parts.append("Fundamentals are unavailable in the connected dataset; this is not a buy recommendation.")
+        return " ".join(parts)
+    symbols = ", ".join(str(row.get("symbol")) for row in records[:5] if row.get("symbol"))
+    suffix = f" Leading rows: {symbols}." if symbols else ""
+    return f"The query returned {len(records)} matching rows.{suffix} See the attached results table for the evidence."
 
 
 # Module-level singleton
