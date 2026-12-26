@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.11"
           cache: pip
-      - run: pip install -r requirements.txt
+      - run: pip install pandas pyarrow requests duckdb pydantic pydantic-settings python-dotenv
       - name: Download NSE data
         run: python -m src.ingestion.nse_downloader --limit-days ${{ github.event.inputs.limit_days || '90' }}
       - name: Build DuckDB
