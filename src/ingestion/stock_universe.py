@@ -89,6 +89,8 @@ def _bse_symbols(
         if response.status_code == 404:
             return None
         response.raise_for_status()
+        if "html" in response.headers.get("Content-Type", "").lower() or response.content.lstrip()[:1] == b"<":
+            return None  # holiday: BSE serves a web page instead of a 404
         if len(response.content) > MAX_RESPONSE_BYTES:
             raise StockUniverseUnavailable("BSE BhavCopy exceeded the size limit")
         frame = pd.read_csv(BytesIO(response.content), dtype=str)
