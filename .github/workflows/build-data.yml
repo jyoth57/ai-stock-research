@@ -1,0 +1,35 @@
+name: Build data
+
+on:
+  workflow_dispatch:
+    inputs:
+      limit_days:
+        description: "Trading days to download (small number = quick test)"
+        default: "5"
+  schedule:
+    - cron: "30 13 * * 1-5"   # weekdays 19:00 IST
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+      - run: pip install -r requirements.txt
+      - name: Download NSE data
+        run: python -m src.ingestion.nse_downloader --limit-days ${{ github.event.inputs.limit_days || '90' }}
+      - name: Build DuckDB
+        run: python -m scripts.build_db
+      - name: Publish quant.db to release "data-latest"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view data-latest >/dev/null 2>&1 || gh release create data-latest --title "Latest data" --notes "Auto-built database"
+          gh release upload data-latest database/duckdb/quant.db --clobber
