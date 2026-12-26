@@ -5,7 +5,7 @@ on:
     inputs:
       limit_days:
         description: "Trading days to download (small number = quick test)"
-        default: "5"
+        default: "90"
   schedule:
     - cron: "30 13 * * 1-5"   # weekdays 19:00 IST
 
@@ -24,7 +24,11 @@ jobs:
       - run: pip install pandas pyarrow requests duckdb pydantic pydantic-settings python-dotenv
       - name: Download NSE data
         run: python -m src.ingestion.nse_downloader --limit-days ${{ github.event.inputs.limit_days || '90' }}
-                gh release upload data-latest database/duckdb/quant.db --clobber
+      - name: Download sector map
+        run: |
+          python -c "from scripts.download_sector_map import download_sector_map; from src.database.duckdb_store import RAW_DATA_DIR; download_sector_map().to_csv(RAW_DATA_DIR / 'sector_map.csv', index=False)"
+      - name: Build DuckDB
+        run: python -m scripts.build_db
       - name: Publish quant.db to release "data-latest"
         env:
           GH_TOKEN: ${{ github.token }}
